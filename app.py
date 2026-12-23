@@ -919,9 +919,9 @@ def search(query, limit=5):
 # ---------------- القرآن ----------------
 QURAN_SURAHS = ['الفاتحة', 'البقرة', 'آل عمران', 'النساء', 'المائدة', 'الأنعام', 'الأعراف', 'الأنفال', 'التوبة', 'يونس', 'هود', 'يوسف', 'الرعد', 'إبراهيم', 'الحجر', 'النحل', 'الإسراء', 'الكهف', 'مريم', 'طه', 'الأنبياء', 'الحج', 'المؤمنون', 'النور', 'الفرقان', 'الشعراء', 'النمل', 'القصص', 'العنكبوت', 'الروم', 'لقمان', 'السجدة', 'الأحزاب', 'سبأ', 'فاطر', 'يس', 'الصافات', 'ص', 'الزمر', 'غافر', 'فصلت', 'الشورى', 'الزخرف', 'الدخان', 'الجاثية', 'الأحقاف', 'محمد', 'الفتح', 'الحجرات', 'ق', 'الذاريات', 'الطور', 'النجم', 'القمر', 'الرحمن', 'الواقعة', 'الحديد', 'المجادلة', 'الحشر', 'الممتحنة', 'الصف', 'الجمعة', 'المنافقون', 'التغابن', 'الطلاق', 'التحريم', 'الملك', 'القلم', 'الحاقة', 'المعارج', 'نوح', 'الجن', 'المزمل', 'المدثر', 'القيامة', 'الإنسان', 'المرسلات', 'النبأ', 'النازعات', 'عبس', 'التكوير', 'الانفطار', 'المطففين', 'الانشقاق', 'البروج', 'الطارق', 'الأعلى', 'الغاشية', 'الفجر', 'البلد', 'الشمس', 'الليل', 'الضحى', 'الشرح', 'التين', 'العلق', 'القدر', 'البينة', 'الزلزلة', 'العاديات', 'القارعة', 'التكاثر', 'العصر', 'الهمزة', 'الفيل', 'قريش', 'الماعون', 'الكوثر', 'الكافرون', 'النصر', 'المسد', 'الإخلاص', 'الفلق', 'الناس']
 
-RECITERS = {'العفاسي': ('https://server8.mp3quran.net/afs/', 'مشاري راشد العفاسي'), 'المنشاوي': ('https://server10.mp3quran.net/minsh/', 'محمد صديق المنشاوي'), 'المعيقلي': ('https://server12.mp3quran.net/maher/', 'ماهر المعيقلي'), 'الدوسري': ('https://server11.mp3quran.net/yasser/', 'ياسر الدوسري'), 'السديس': ('https://server11.mp3quran.net/sds/', 'عبد الرحمن السديس'), 'الشريم': ('https://server7.mp3quran.net/shur/', 'سعود الشريم'), 'الغامدي': ('https://server7.mp3quran.net/s_gmd/', 'سعد الغامدي'), 'العجمي': ('https://server8.mp3quran.net/ajm/', 'أحمد العجمي'), 'الحصري': ('https://server13.mp3quran.net/husr/', 'محمود خليل الحصري'), 'الطبلاوي': ('https://server12.mp3quran.net/tblawi/', 'محمد محمود الطبلاوي')}
+RECITERS = {'الدوسري': ('https://server11.mp3quran.net/yasser/', 'ياسر الدوسري'), 'المنشاوي': ('https://server10.mp3quran.net/minsh/', 'محمد صديق المنشاوي'), 'عبد الباسط': ('https://server7.mp3quran.net/basit/', 'عبد الباسط عبد الصمد'), 'الحصري': ('https://server13.mp3quran.net/husr/', 'محمود خليل الحصري'), 'السديس': ('https://server11.mp3quran.net/sds/', 'عبد الرحمن السديس'), 'الشريم': ('https://server7.mp3quran.net/shur/', 'سعود الشريم'), 'الغامدي': ('https://server7.mp3quran.net/s_gmd/', 'سعد الغامدي'), 'العجمي': ('https://server8.mp3quran.net/ajm/', 'أحمد العجمي'), 'الطبلاوي': ('https://server12.mp3quran.net/tblawi/', 'محمد محمود الطبلاوي'), 'المعيقلي': ('https://server12.mp3quran.net/maher/', 'ماهر المعيقلي')}
 
-DEFAULT_RECITER = "العفاسي"
+DEFAULT_RECITER = ""
 
 
 def _norm_ar(t):
@@ -953,16 +953,16 @@ def quran_surah(name_or_num):
 
 def reciter_key(name):
     if not name:
-        return DEFAULT_RECITER
+        return ""
     want = _norm_ar(name)
     for key in RECITERS:
         if _norm_ar(key) in want or want in _norm_ar(key):
             return key
-    return DEFAULT_RECITER
+    return ""
 
 
 def quran_url(surah_no, reciter=None):
-    key = reciter_key(reciter)
+    key = reciter_key(reciter) or random_reciter()
     base = RECITERS[key][0]
     return base + str(int(surah_no)).zfill(3) + ".mp3", key
 
@@ -1077,6 +1077,13 @@ def _run_stream(args, timeout=DL_TIMEOUT, progress=None):
         pass
     code = p.wait()
     return code, "".join(lines), "", int((time.time() - t0) * 1000)
+
+
+def random_reciter(exclude=""):
+    import random
+
+    keys = [k for k in RECITERS if k != exclude] or list(RECITERS)
+    return random.choice(keys)
 
 # ======================================================================
 # من الملف: brain.py
@@ -2835,20 +2842,24 @@ def quran_request(text):
 
 
 def reciter_of(assistant, chat_id):
-    return assistant.db.get_setting("reciter:%s" % chat_id) or media.DEFAULT_RECITER
+    """آخر قارئ اختاره الشات، أو فاضي لو لسه مختارش."""
+    return assistant.db.get_setting("reciter:%s" % chat_id) or ""
 
 
-def surah_buttons(surah_no):
+def surah_buttons(surah_no, current=""):
     rows = []
     row = []
     for key in list(media.RECITERS)[:6]:
-        row.append({"text": media.RECITERS[key][1].split()[0], "callback_data": "qau|%d|%s" % (surah_no, key)})
+        mark = "▸ " if key == current else ""
+        row.append({"text": mark + media.RECITERS[key][1].split()[0],
+                    "callback_data": "qau|%d|%s" % (surah_no, key)})
         if len(row) == 3:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([{"text": "📖 نص السورة", "callback_data": "qtx|%d" % surah_no}])
+    rows.append([{"text": "🎲 عشوائي", "callback_data": "qau|%d|random" % surah_no},
+                 {"text": "📖 نص السورة", "callback_data": "qtx|%d" % surah_no}])
     return rows
 
 
@@ -2863,11 +2874,17 @@ def handle_quran(tg, assistant, chat_id, query):
         return
     n, name = cands[0]
     last = reciter_of(assistant, chat_id)
-    head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
-    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n))
+    if last:
+        head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
+    else:
+        head = "سورة %s — أول مرة، تحب تسمعها بصوت مين؟" % name
+    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n, last))
 
 
 def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
+    last = reciter_of(assistant, chat_id)
+    if not reciter or reciter == "random" or reciter not in media.RECITERS:
+        reciter = media.random_reciter(last)
     assistant.db.set_setting("reciter:%s" % chat_id, reciter)
     wait = dl_cooldown(assistant, chat_id)
     if wait:
@@ -2877,12 +2894,12 @@ def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
     name = media.QURAN_SURAHS[int(surah_no) - 1]
     mem = assistant.mem_for(chat_id)
     assistant.db.add_note(mem, "طلب سورة %s بصوت %s — بدأ التنزيل." % (name, media.RECITERS[key][1]))
-    pm = ProgressMsg(tg, chat_id, "… بنزّل سورة %s" % name)
+    pm = ProgressMsg(tg, chat_id, "… بنزّل سورة %s بصوت %s" % (name, media.RECITERS[key][1].split()[0]))
     stop = threading.Event()
     threading.Thread(target=typing_while, args=(tg, chat_id, stop), daemon=True).start()
 
     def on_prog(pct, size):
-        pm.update("… بنزّل سورة %s %d%% من %s · %dث" % (name, int(pct), size, pm.elapsed()))
+        pm.update("… بنزّل سورة %s بصوت %s — %d%% من %s · %dث" % (name, media.RECITERS[key][1].split()[0], int(pct), size, pm.elapsed()))
 
     hint = "سورة %s — %s" % (name, media.RECITERS[key][1])
     try:
@@ -3215,10 +3232,6 @@ def quran_request(text):
     if not q:
         return None
     return q if media.quran_matches(q) else None
-
-
-def reciter_of(assistant, chat_id):
-    return assistant.db.get_setting("reciter:%s" % chat_id) or media.DEFAULT_RECITER
 
 
 def surah_buttons(surah_no):
@@ -3936,7 +3949,8 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     elif not url:
                         out = {"ok": False, "error": "no url"}
                     else:
-                        dl_mem = assistant.mem_for(chat) if hasattr(assistant, "mem_for") else chat
+                        dl_target = getattr(assistant, "owner_id", None) or int(qs.get("chat", ["0"])[0] or 0)
+                        dl_mem = assistant.mem_for(dl_target) if hasattr(assistant, "mem_for") else dl_target
                         try:
                             assistant.db.add_note(dl_mem, "طلب تنزيل من اللينك: %s — بدأ." % url[:120])
                         except Exception:
