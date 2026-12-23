@@ -724,11 +724,14 @@ class Store:
             row = self.db.execute("SELECT count(DISTINCT day) c FROM daily_answers WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()
         return row["c"] or 0
 
-    def weekly_top(self, chat_id, limit=5):
+    def weekly_top(self, chat_id, since_day, limit=5):
+        """إجمالي التحدي اليومي من يوم معين (بتوقيت القاهرة) — مش من أول التاريخ."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT user_id, sum(correct) s FROM daily_answers WHERE chat_id=? GROUP BY user_id ORDER BY s DESC LIMIT ?",
-                (chat_id, limit),
+                "SELECT d.user_id AS user_id, coalesce(g.name, 'لاعب') AS name, sum(d.correct) s "
+                "FROM daily_answers d LEFT JOIN game_scores g ON g.chat_id=d.chat_id AND g.user_id=d.user_id "
+                "WHERE d.chat_id=? AND d.day>=? GROUP BY d.user_id ORDER BY s DESC LIMIT ?",
+                (chat_id, since_day, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -3134,7 +3137,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "wave2-1"
+BUILD = "wave2-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -4145,9 +4148,19 @@ def g_mystery_reveal(tg, assistant, chat_id, user_id):
     g_stop(chat_id)
 
 
-def g_daily(tg, assistant, chat_id, user_id, name):
+def cairo_day(offset_days=0):
+    """تاريخ اليوم بتوقيت القاهرة — اليوم بيتغير نص الليل عنده، مش ٢ الصبح."""
     import datetime
-    day = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    try:
+        from zoneinfo import ZoneInfo
+        d = datetime.datetime.now(ZoneInfo("Africa/Cairo"))
+    except Exception:
+        d = datetime.datetime.utcnow() + datetime.timedelta(hours=2)
+    return (d + datetime.timedelta(days=offset_days)).strftime("%Y-%m-%d")
+
+
+def g_daily(tg, assistant, chat_id, user_id, name):
+    day = cairo_day()
     idx = int(day.replace("-", "")) % len(games2.DAILY_QUESTIONS)
     q = games2.daily_question(idx)
     st = {"game": "daily", "starter": str(user_id), "players": {}, "scores": {}, "day": day,
@@ -4194,6 +4207,10 @@ def g_badges_screen(tg, assistant, chat_id):
         bs = assistant.db.badges_of(chat_id, r["user_id"])
         marks = " ".join(games2.BADGES[b][0] for b in bs if b in games2.BADGES)
         lines.append("%d) %s — %d نقطة (مستوى %d) %s" % (i, r["name"] or "لاعب", r["points"], games.level_of(r["points"]), marks))
+    week = assistant.db.weekly_top(chat_id, cairo_day(-6), 3)
+    if week:
+        lines.append("")
+        lines.append("🎯 تحدي الأسبوع (آخر ٧ أيام): " + "، ".join("%s %d" % (r["name"] or "لاعب", r["s"]) for r in week))
     lines.append("")
     lines.append("الشارات: 🥇 أول فوز · 🏅 خمس انتصارات · 💎 جولة كاملة · 🔥 سبعة أيام")
     tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True)
