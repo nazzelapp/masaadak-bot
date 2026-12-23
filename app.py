@@ -2614,7 +2614,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "menus-1"
+BUILD = "menus-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -4245,6 +4245,24 @@ def start_health_server(db, me, assistant_handle, assistant=None):
 
         def do_GET(self):
             if self._web():
+                return
+            if self.path.startswith("/whoami"):
+                out = {
+                    "build": BUILD,
+                    "file": os.path.abspath(__file__),
+                    "argv0": sys.argv[0] if sys.argv else "",
+                    "cwd": os.getcwd(),
+                    "python": sys.version.split()[0],
+                    "started": datetime.datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S"),
+                    "app_size": os.path.getsize(os.path.abspath(__file__)) if os.path.exists(os.path.abspath(__file__)) else 0,
+                    "has_menus": "def menu_root" in open(os.path.abspath(__file__), encoding="utf-8", errors="ignore").read(),
+                }
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
                 return
             if self.path.startswith("/kv"):
                 import urllib.parse as _up
