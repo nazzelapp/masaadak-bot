@@ -2318,7 +2318,9 @@ class Model:
         """ترتيب المحاولات: السريع للرسائل القصيرة، والأقوى أول للرسائل الطويلة/الصعبة."""
         out = []
         fast_g = self.model_name or "gemini-3.5-flash-lite"
-        # ملاحظة: Groq بيرفض من IP السيرفر (Cloudflare 1010)، فمش بنقدمه — بيفضل احتياطي في السلم بس
+        if hint == "short" and self.groq_key:
+            # الرسايل القصيرة: Groq الأول (أسرع في الإجمالي)، وجيميني احتياطي لو اتحدد أو رفض
+            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
         if hint == "long" and self.strong_name:
             out.append(("gemini", self.strong_name))
         out.append(("gemini", fast_g))
@@ -3277,7 +3279,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "fast-4"
+BUILD = "fast-5"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
