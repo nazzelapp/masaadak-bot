@@ -976,6 +976,48 @@ def is_commercial_music(item):
         return True
     return any(h in title for h in MUSIC_TITLE_HINTS)
 
+def quran_matches(name_or_num):
+    """كل الاحتمالات القريبة: للاسم أو الرقم. بيرجع قائمة (رقم، اسم)."""
+    raw = str(name_or_num or "").strip()
+    if raw.isdigit():
+        n = int(raw)
+        return [(n, QURAN_SURAHS[n - 1])] if 1 <= n <= 114 else []
+    want = _norm_ar(raw)
+    if not want:
+        return []
+    exact = [(i, name) for i, name in enumerate(QURAN_SURAHS, 1) if _norm_ar(name) == want]
+    if exact:
+        return exact
+    inside = [(i, name) for i, name in enumerate(QURAN_SURAHS, 1)
+              if want in _norm_ar(name) or _norm_ar(name) in want]
+    if inside:
+        return inside[:5]
+    import difflib
+
+    names = [_norm_ar(n) for n in QURAN_SURAHS]
+    close = difflib.get_close_matches(want, names, n=3, cutoff=0.75)
+    return [(names.index(c) + 1, QURAN_SURAHS[names.index(c)]) for c in close]
+
+
+QURAN_TEXT_API = "https://api.alquran.cloud/v1/surah/%d/quran-uthmani"
+
+
+def quran_text(surah_no):
+    """نص السورة. بيرجع (نص، عدد الآيات) أو None."""
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(QURAN_TEXT_API % int(surah_no),
+                                     headers={"User-Agent": "masaadak/1.0"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        ayahs = (d.get("data") or {}).get("ayahs") or []
+        text = "\n".join("﴿%d﴾ %s" % (a.get("numberInSurah", i + 1), a.get("text", ""))
+                          for i, a in enumerate(ayahs))
+        return text, len(ayahs)
+    except Exception:
+        return None
+
 # ======================================================================
 # من الملف: brain.py
 # ======================================================================
@@ -2544,6 +2586,17 @@ def handle_callback(tg, assistant, cq):
             assistant.db.set_muted(chat_id, 1)
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
             return
+        if data.startswith("qsl|"):
+            n = int(data.split("|")[1])
+            tg.edit(chat_id, mid, "سورة %s — اختار القارئ:" % media.QURAN_SURAHS[n - 1], keyboard=surah_buttons(n))
+            return
+        if data.startswith("qau|"):
+            parts = data.split("|")
+            quran_send_audio(tg, assistant, chat_id, mid, int(parts[1]), parts[2] if len(parts) > 2 else "")
+            return
+        if data.startswith("qtx|"):
+            quran_send_text(tg, assistant, chat_id, mid, int(data.split("|")[1]))
+            return
         if data.startswith("pk|"):
             handle_pick(tg, assistant, chat_id, mid, data.split("|", 1)[1])
             return
@@ -2632,6 +2685,93 @@ def announce_update(db, tg, assistant):
     return sent
 
 
+
+
+
+# ---------------------------------------------------------------- القرآن
+def quran_request(text):
+    """هل الرسالة طلب سورة؟ بيرجع الجزء اللي فيه اسم السورة أو None."""
+    t = (text or "").strip()
+    if not t or media.media_link_in(t):
+        return None
+    low = _re.sub(r"[\u064B-\u0652\u0670\u0640]", "", t)
+    if "سوره" in low or "سورة" in low:
+        low = _re.sub(r"(سوره|سورة)\s*", "", low)
+    elif not any(v in low for v in ("نزل", "نزّل", "هات", "جيب", "شغل", "ابحث")):
+        return None
+    q = low
+    for w in ("نزل", "نزّل", "هات", "جيب", "شغل", "ابحث", "لي", "على", "عن", "يا", "من", "فضلك", "بصوت", "صوت", "القارئ", "قارئ", "الشيخ", "شيخ"):
+        q = q.replace(w, " ")
+    q = " ".join(q.split()).strip(" :.-،,")
+    if not q:
+        return None
+    return q if media.quran_matches(q) else None
+
+
+def reciter_of(assistant, chat_id):
+    return assistant.db.get_setting("reciter:%s" % chat_id) or media.DEFAULT_RECITER
+
+
+def surah_buttons(surah_no):
+    rows = []
+    row = []
+    for key in list(media.RECITERS)[:6]:
+        row.append({"text": media.RECITERS[key][1].split()[0], "callback_data": "qau|%d|%s" % (surah_no, key)})
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "📖 نص السورة", "callback_data": "qtx|%d" % surah_no}])
+    return rows
+
+
+def handle_quran(tg, assistant, chat_id, query):
+    cands = media.quran_matches(query)
+    if not cands:
+        tg.send(chat_id, "مش لاقي سورة بالاسم ده. اكتب اسمها زي ما بتقولها، أو رقمها من ١ لـ ١١٤.")
+        return
+    if len(cands) > 1:
+        kb = [[{"text": "%d) %s" % (n, name), "callback_data": "qsl|%d" % n} for n, name in cands[:4]]]
+        tg.send_get_id(chat_id, "في أكتر من سورة قريبة من الاسم ده، اختار:", keyboard=kb)
+        return
+    n, name = cands[0]
+    last = reciter_of(assistant, chat_id)
+    head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
+    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n))
+
+
+def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
+    assistant.db.set_setting("reciter:%s" % chat_id, reciter)
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
+        return
+    url, key = media.quran_url(surah_no, reciter)
+    name = media.QURAN_SURAHS[int(surah_no) - 1]
+    tg.edit(chat_id, mid, "… بنزّل سورة %s بصوت %s" % (name, media.RECITERS[key][1]))
+    t0 = time.time()
+    res = media.download(url, FILES_DIR)
+    if not res.get("ok"):
+        tg.edit(chat_id, mid, res.get("error") or "التنزيل فشل.")
+        return
+    sent = tg.send_file(chat_id, res["path"], "سورة %s — %s" % (name, media.RECITERS[key][1]))
+    ms = int((time.time() - t0) * 1000)
+    tg.edit(chat_id, mid, "تم ✅ سورة %s (%s) في %.1f ثانية" % (name, res.get("size"), ms / 1000.0))
+    print("QURAN surah=%d reciter=%s ms=%d size=%s ok=%s" % (surah_no, key, ms, res.get("size"), sent.get("ok")), flush=True)
+
+
+def quran_send_text(tg, assistant, chat_id, mid, surah_no):
+    tg.edit(chat_id, mid, "… بجيب نص السورة")
+    got = media.quran_text(surah_no)
+    if not got:
+        tg.edit(chat_id, mid, "مش قادر أجيب نص السورة دلوقتي. جرّب تاني.")
+        return
+    text, count = got
+    name = media.QURAN_SURAHS[int(surah_no) - 1]
+    tg.edit(chat_id, mid, "سورة %s — %d آية" % (name, count))
+    for chunk in md_chunks(text, 3800):
+        tg.send(chat_id, chunk)
 
 
 # ---------------------------------------------------------------- سياسة الأغاني
@@ -3496,7 +3636,11 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             if murl:
                 handle_media(tg, assistant, chat_id, murl)
             elif song:
-                handle_name_search(tg, assistant, chat_id, song)
+                q = quran_request(text)
+                if q is not None:
+                    handle_quran(tg, assistant, chat_id, q)
+                else:
+                    handle_name_search(tg, assistant, chat_id, song)
             elif looks_like_tool(text):
                 _touch_conv(assistant, chat_id, text)
                 mid = tg.send_get_id(chat_id, "… بفكر")
