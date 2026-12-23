@@ -2278,6 +2278,33 @@ class Telegram:
             print("EDITFAIL %s" % desc[:160], flush=True)
         return bool(r.get("ok"))
 
+    def send_audio(self, chat_id, path, title="", performer="", duration=0, caption=""):
+        """صوت بيتبعت كـaudio عشان يطلع مشغل جوه تليجرام مش ملف."""
+        with open(path, "rb") as f:
+            content = f.read()
+        params = {"chat_id": str(chat_id), "title": (title or "")[:64], "performer": (performer or "")[:64]}
+        if caption:
+            params["caption"] = caption[:900]
+        if duration:
+            params["duration"] = int(duration)
+        r = self.call("sendAudio", params, timeout=300,
+                      files={"audio": (os.path.basename(path), content)})
+        if not r.get("ok"):
+            return self.send_file(chat_id, path, caption or title)
+        return r
+
+    def send_video(self, chat_id, path, caption="", title=""):
+        with open(path, "rb") as f:
+            content = f.read()
+        params = {"chat_id": str(chat_id), "supports_streaming": "true"}
+        if caption:
+            params["caption"] = caption[:900]
+        r = self.call("sendVideo", params, timeout=300,
+                      files={"video": (os.path.basename(path), content)})
+        if not r.get("ok"):
+            return self.send_file(chat_id, path, caption or title)
+        return r
+
     def send_file(self, chat_id, path, caption=""):
         with open(path, "rb") as f:
             content = f.read()
@@ -2758,7 +2785,8 @@ def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
     if not res.get("ok"):
         tg.edit(chat_id, mid, res.get("error") or "التنزيل فشل.")
         return
-    sent = tg.send_file(chat_id, res["path"], hint)
+    sent = tg.send_audio(chat_id, res["path"], title="سورة %s" % name,
+                         performer=media.RECITERS[key][1], caption=hint)
     ms = int((time.time() - t0) * 1000)
     tg.edit(chat_id, mid, "تم ✅ سورة %s (%s) في %.1f ثانية" % (name, res.get("size"), ms / 1000.0))
     print("QURAN surah=%d reciter=%s ms=%d size=%s ok=%s" % (surah_no, key, ms, res.get("size"), sent.get("ok")), flush=True)
@@ -3041,7 +3069,10 @@ def run_download(tg, assistant, chat_id, mid, mode):
             keyboard=[[{"text": "🔁 جرّب تاني", "callback_data": "dl|%s" % mode}]],
         )
         return
-    sent = tg.send_file(chat_id, res["path"], res["name"])
+    if res["path"].lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
+        sent = tg.send_video(chat_id, res["path"], caption=res["name"])
+    else:
+        sent = tg.send_file(chat_id, res["path"], res["name"])
     if sent.get("ok"):
         tg.edit(chat_id, mid, "تم ✅ %s (%s)" % (res["name"], res["size"]))
     else:
