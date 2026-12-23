@@ -107,10 +107,16 @@ def get(host, path, headers=None, timeout=45, retries=1):
 # ======================================================================
 # من الملف: store.py
 # ======================================================================
-"""الذاكرة: كل حاجة بتتحفظ في ملف SQLite واحد، فمفيش حاجة بتضيع لو البوت قفل وفتح."""
+"""الذاكرة: SQLite محلي + نسخة على Turso عشان البيانات تعيش بعد كل تحديث."""
+import datetime
+import json
+import os
+import queue as _queue
 import sqlite3
 import threading
-import datetime
+import time
+import urllib.request
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -168,18 +174,179 @@ def now_str():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+
+
+def _cell(cell):
+    t = (cell or {}).get("type")
+    v = (cell or {}).get("value")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(v)
+    if t == "float":
+        return float(v)
+    if t == "blob":
+        return v
+    return v
+
+
+class Turso:
+    """عميل صغير على HTTP API بتاع Turso — من غير أي مكتبة خارجية."""
+
+    def __init__(self, url, token):
+        self.base = (url or "").replace("libsql://", "https://").rstrip("/")
+        self.token = token or ""
+
+    def execute(self, sql, params=()):
+        args = []
+        for p in params or ():
+            if p is None:
+                args.append({"type": "null"})
+            elif isinstance(p, bool):
+                args.append({"type": "integer", "value": "1" if p else "0"})
+            elif isinstance(p, int):
+                args.append({"type": "integer", "value": str(p)})
+            elif isinstance(p, float):
+                args.append({"type": "float", "value": repr(p)})
+            else:
+                args.append({"type": "text", "value": str(p)})
+        body = json.dumps(
+            {"requests": [{"type": "execute", "stmt": {"sql": sql, "args": args, "want_rows": True}}]}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self.base + "/v2/pipeline",
+            data=body,
+            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        res = (data.get("results") or [{}])[0]
+        if res.get("type") == "error":
+            raise RuntimeError(str(res.get("error"))[:200])
+        result = (res.get("response") or {}).get("result") or {}
+        cols = [c.get("name") for c in (result.get("cols") or [])]
+        return [{cols[i]: _cell(c) for i, c in enumerate(row)} for row in (result.get("rows") or [])]
+
+
+class Mirror(threading.Thread):
+    """بيبعت الكتابات على Turso في الخلفية، وبيسجّل الفشل من غير ما يوقف البوت."""
+
+    def __init__(self, turso):
+        super().__init__(daemon=True)
+        self.turso = turso
+        self.q = _queue.Queue(maxsize=2000)
+        self.sent = 0
+        self.failed = 0
+
+    def push(self, sql, params):
+        try:
+            self.q.put_nowait((sql, params))
+        except Exception:
+            self.failed += 1
+
+    def run(self):
+        while True:
+            sql, params = self.q.get()
+            for _ in range(2):
+                try:
+                    self.turso.execute(sql, params)
+                    self.sent += 1
+                    break
+                except Exception as e:
+                    self.failed += 1
+                    print("TURSO-WRITE-FAIL %s" % str(e)[:120], flush=True)
+                    time.sleep(0.4)
+
+
+def _is_write(sql):
+    head = (sql or "").lstrip()[:12].upper()
+    return head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER"))
+
+
+class MirroredConn:
+    """نفس واجهة sqlite3، بس أي كتابة بتتبعت كمان لـ Turso."""
+
+    def __init__(self, conn, mirror):
+        self._conn = conn
+        self._mirror = mirror
+
+    def execute(self, sql, params=()):
+        cur = self._conn.execute(sql, params)
+        if self._mirror is not None and _is_write(sql):
+            self._mirror.push(sql, params)
+        return cur
+
+    def executemany(self, sql, seq):
+        cur = self._conn.executemany(sql, seq)
+        if self._mirror is not None and _is_write(sql):
+            for params in seq:
+                self._mirror.push(sql, params)
+        return cur
+
+    def executescript(self, sql):
+        return self._conn.executescript(sql)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 class Store:
     """وصلة واحدة بقاعدة البيانات، محمية بقفل عشان أكتر من ثريد يستخدموها."""
 
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        url = os.environ.get("TURSO_URL") or ""
+        token = os.environ.get("TURSO_TOKEN") or ""
+        self.turso = Turso(url, token) if (url and token) else None
+        self.mirror = Mirror(self.turso) if self.turso else None
+        if self.mirror:
+            self.mirror.start()
+            print("STORE turso=%s" % self.turso.base.split("//")[-1], flush=True)
+        raw = sqlite3.connect(path, check_same_thread=False)
+        raw.row_factory = sqlite3.Row
+        self.db = MirroredConn(raw, self.mirror)
         with self.lock:
-            self.db.executescript(SCHEMA)
-            self.db.commit()
+            raw.executescript(SCHEMA)
+            raw.commit()
         self._migrate()
+        if self.turso:
+            try:
+                self.restore_from_turso()
+            except Exception as e:
+                print("TURSO-RESTORE-FAIL %s" % str(e)[:150], flush=True)
+
+    def restore_from_turso(self):
+        """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
+        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue"]
+        for table in tables:
+            try:
+                local = self.db._conn.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
+            except Exception:
+                continue
+            if local:
+                continue
+            try:
+                rows = self.turso.execute("SELECT * FROM %s" % table)
+            except Exception as e:
+                print("TURSO-RESTORE-TABLE-FAIL %s %s" % (table, str(e)[:100]), flush=True)
+                continue
+            if not rows:
+                continue
+            cols = [r[1] for r in self.db._conn.execute("PRAGMA table_info(%s)" % table)]
+            use = [c for c in cols if c in rows[0]]
+            if not use:
+                continue
+            sql = "INSERT OR REPLACE INTO %s (%s) VALUES (%s)" % (
+                table, ",".join(use), ",".join("?" for _ in use))
+            with self.lock:
+                for r in rows:
+                    self.db._conn.execute(sql, tuple(r.get(c) for c in use))
+                self.db._conn.commit()
+            print("TURSO-RESTORED %s rows=%d" % (table, len(rows)), flush=True)
 
     def _migrate(self):
         """يضيف الأعمدة الجديدة لقاعدة قديمة من غير ما يمسح حاجة."""
@@ -3898,6 +4065,33 @@ def start_health_server(db, me, assistant_handle, assistant=None):
         def do_GET(self):
             if self._web():
                 return
+            if self.path.startswith("/kv"):
+                import urllib.parse as _up
+
+                qs = _up.parse_qs(_up.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        key = qs.get("k", ["proof"])[0]
+                        if "v" in qs:
+                            db.set_setting(key, qs["v"][0])
+                            out = {"ok": True, "wrote": key, "len": len(qs["v"][0]), "turso": bool(getattr(db, "turso", None))}
+                        else:
+                            out = {"ok": True, "key": key, "value": db.get_setting(key),
+                                   "turso": bool(getattr(db, "turso", None)),
+                                   "sent": getattr(getattr(db, "mirror", None), "sent", 0),
+                                   "failed": getattr(getattr(db, "mirror", None), "failed", 0)}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/imgtest"):
                 import urllib.parse as _up
 
@@ -4037,6 +4231,9 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     "uptime_seconds": int(time.time() - started),
                     "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "pending_reminders": len(db.due_reminders()),
+                    "turso": bool(getattr(db, "turso", None)),
+                    "turso_sent": getattr(getattr(db, "mirror", None), "sent", 0),
+                    "turso_failed": getattr(getattr(db, "mirror", None), "failed", 0),
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
