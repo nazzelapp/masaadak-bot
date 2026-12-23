@@ -161,6 +161,20 @@ CREATE TABLE IF NOT EXISTS chats (
     muted_updates INTEGER NOT NULL DEFAULT 0,
     announced TEXT
 );
+CREATE TABLE IF NOT EXISTS game_badges (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  badge TEXT NOT NULL,
+  earned_at TEXT,
+  PRIMARY KEY (chat_id, user_id, badge)
+);
+CREATE TABLE IF NOT EXISTS daily_answers (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  correct INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (chat_id, user_id, day)
+);
 CREATE TABLE IF NOT EXISTS game_scores (
   chat_id INTEGER NOT NULL,
   user_id INTEGER NOT NULL,
@@ -398,6 +412,9 @@ class Store:
                 self.db.execute("ALTER TABLE facts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
             if "superseded_by" not in fcols:
                 self.db.execute("ALTER TABLE facts ADD COLUMN superseded_by INTEGER")
+            gcols = [r[1] for r in self.db.execute("PRAGMA table_info(game_settings)")]
+            if gcols and "intensity" not in gcols:
+                self.db.execute("ALTER TABLE game_settings ADD COLUMN intensity INTEGER NOT NULL DEFAULT 1")
             self.db.commit()
 
     # ---------- المحادثة ----------
@@ -612,21 +629,21 @@ class Store:
     # ---------- الألعاب ----------
     def g_settings(self, chat_id):
         with self.lock:
-            row = self.db.execute("SELECT enabled, who, answer_secs FROM game_settings WHERE chat_id=?", (chat_id,)).fetchone()
+            row = self.db.execute("SELECT enabled, who, answer_secs, intensity FROM game_settings WHERE chat_id=?", (chat_id,)).fetchone()
         if not row:
-            return {"enabled": 1, "who": "all", "answer_secs": 30}
-        return {"enabled": row["enabled"], "who": row["who"], "answer_secs": row["answer_secs"]}
+            return {"enabled": 1, "who": "all", "answer_secs": 30, "intensity": 1}
+        return {"enabled": row["enabled"], "who": row["who"], "answer_secs": row["answer_secs"], "intensity": row["intensity"]}
 
     def set_g_setting(self, chat_id, key, value):
-        if key not in ("enabled", "who", "answer_secs"):
+        if key not in ("enabled", "who", "answer_secs", "intensity"):
             return False
         cur = self.g_settings(chat_id)
         cur[key] = value
         with self.lock:
             self.db.execute(
-                "INSERT INTO game_settings (chat_id, enabled, who, answer_secs) VALUES (?,?,?,?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET enabled=excluded.enabled, who=excluded.who, answer_secs=excluded.answer_secs",
-                (chat_id, int(cur["enabled"]), cur["who"], int(cur["answer_secs"])),
+                "INSERT INTO game_settings (chat_id, enabled, who, answer_secs, intensity) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET enabled=excluded.enabled, who=excluded.who, answer_secs=excluded.answer_secs, intensity=excluded.intensity",
+                (chat_id, int(cur["enabled"]), cur["who"], int(cur["answer_secs"]), int(cur.get("intensity") or 1)),
             )
             self.db.commit()
         return True
@@ -671,6 +688,49 @@ class Store:
         with self.lock:
             self.db.execute("DELETE FROM game_sessions WHERE chat_id=?", (chat_id,))
             self.db.commit()
+
+    # ---------- الشارات والتحدي اليومي ----------
+    def add_badge(self, chat_id, user_id, badge):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO game_badges (chat_id, user_id, badge, earned_at) VALUES (?,?,?,?)",
+                (chat_id, user_id, badge, now_str()),
+            )
+            self.db.commit()
+            return bool(cur.rowcount)
+
+    def badges_of(self, chat_id, user_id):
+        with self.lock:
+            rows = self.db.execute("SELECT badge FROM game_badges WHERE chat_id=? AND user_id=? ORDER BY earned_at", (chat_id, user_id)).fetchall()
+        return [r["badge"] for r in rows]
+
+    def daily_answer(self, chat_id, user_id, day, correct):
+        """بيرجع True لو دي أول محاولة النهاردة، False لو جاوب قبل كده."""
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO daily_answers (chat_id, user_id, day, correct) VALUES (?,?,?,?)",
+                (chat_id, user_id, day, 1 if correct else 0),
+            )
+            self.db.commit()
+            return bool(cur.rowcount)
+
+    def daily_count(self, chat_id, day):
+        with self.lock:
+            row = self.db.execute("SELECT count(*) c, sum(correct) s FROM daily_answers WHERE chat_id=? AND day=?", (chat_id, day)).fetchone()
+        return {"players": row["c"] or 0, "correct": row["s"] or 0}
+
+    def days_played(self, chat_id, user_id):
+        with self.lock:
+            row = self.db.execute("SELECT count(DISTINCT day) c FROM daily_answers WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()
+        return row["c"] or 0
+
+    def weekly_top(self, chat_id, limit=5):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT user_id, sum(correct) s FROM daily_answers WHERE chat_id=? GROUP BY user_id ORDER BY s DESC LIMIT ?",
+                (chat_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def stats(self):
         """أرقام حقيقية من القاعدة للوحة المسؤول."""
@@ -2633,6 +2693,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+import games2
 
 # كل حسابات الوقت بتاعة صاحب البوت في القاهرة، مش توقيت السيرفر (UTC)
 os.environ.setdefault("TZ", "Africa/Cairo")
@@ -2901,7 +2962,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "release-1"
+BUILD = "wave2-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3185,6 +3246,12 @@ def handle_callback(tg, assistant, cq):
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
             return
         admin = is_admin(assistant, chat_id, uid)
+        if data.startswith("gv|"):
+            g_mystery_pick(tg, assistant, chat_id, uid, nm, data.split("|")[1])
+            return
+        if data.startswith("gd|"):
+            g_daily_answer(tg, assistant, chat_id, uid, nm, data.split("|")[1])
+            return
         if data.startswith("gm|"):
             parts = data.split("|")
             what = parts[1] if len(parts) > 1 else "menu"
@@ -3206,6 +3273,22 @@ def handle_callback(tg, assistant, cq):
                 g_answer(tg, assistant, chat_id, uid, nm, parts[2])
             elif what == "end":
                 g_end(tg, assistant, chat_id, uid, nm)
+            elif what == "spicy":
+                g_spicy_open(tg, assistant, chat_id, uid, nm)
+            elif what == "card":
+                g_spicy_next(tg, assistant, chat_id, uid)
+            elif what == "mystery":
+                g_mystery_open(tg, assistant, chat_id, uid, nm)
+            elif what == "clue":
+                g_mystery_clue(tg, assistant, chat_id, uid)
+            elif what == "vote":
+                g_mystery_vote(tg, assistant, chat_id, uid)
+            elif what == "reveal":
+                g_mystery_reveal(tg, assistant, chat_id, uid)
+            elif what == "daily":
+                g_daily(tg, assistant, chat_id, uid, nm)
+            elif what == "badges":
+                g_badges_screen(tg, assistant, chat_id)
             elif what == "top":
                 g_top(tg, assistant, chat_id)
             elif what == "cfg":
@@ -3220,6 +3303,9 @@ def handle_callback(tg, assistant, cq):
                     assistant.db.set_g_setting(chat_id, "enabled", 0 if cfg["enabled"] else 1)
                 elif key == "who":
                     assistant.db.set_g_setting(chat_id, "who", "admin" if cfg["who"] == "all" else "all")
+                elif key == "intensity":
+                    nxt = int(cfg.get("intensity") or 1) + 1
+                    assistant.db.set_g_setting(chat_id, "intensity", 1 if nxt > 3 else nxt)
                 elif key == "answer_secs":
                     nxt = {20: 30, 30: 45, 45: 20}.get(int(cfg["answer_secs"]), 30)
                     assistant.db.set_g_setting(chat_id, "answer_secs", nxt)
@@ -3711,11 +3797,234 @@ def g_stop(chat_id):
         GSTATE.pop(chat_id, None)
 
 
+# ---------------------------------------------------------------- الموجة التانية
+SPICY_CARDS_PER_SESSION = 6
+MYSTERY_VOTE_SECS = 25
+
+
 def g_menu(chat_id):
     rows = [[{"text": "%s %s" % (v["emoji"], v["name"]), "callback_data": "gm|new|%s" % k}] for k, v in games.GAMES.items()]
+    rows.append([{"text": "🃏 صراحة وجرأة", "callback_data": "gm|spicy"},
+                 {"text": "🔍 لعبة غموض", "callback_data": "gm|mystery"}])
+    rows.append([{"text": "🎯 تحدي اليوم", "callback_data": "gm|daily"},
+                 {"text": "🎖️ الشارات", "callback_data": "gm|badges"}])
     rows.append([{"text": "🏆 الترتيب", "callback_data": "gm|top"}, {"text": "⚙️ إعدادات الألعاب", "callback_data": "gm|cfg"}])
     rows.append([{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}])
     return rows
+
+
+def _may_control(assistant, chat_id, st, user_id):
+    return str(user_id) == str(st.get("starter")) or is_admin(assistant, chat_id, user_id)
+
+
+def g_spicy_open(tg, assistant, chat_id, user_id, name):
+    cfg = g_cfg(assistant, chat_id)
+    if not cfg["enabled"]:
+        tg.send(chat_id, "الألعاب مقفولة في الجروب ده 🚫")
+        return
+    if g_alive(chat_id):
+        tg.send(chat_id, "فيه لعبة شغالة أصلاً — خلصوها الأول 🎮")
+        return
+    deck = games2.spicy_deck(cfg.get("intensity") or 1)
+    st = {"game": "spicy", "starter": str(user_id), "players": {str(user_id): name}, "scores": {},
+          "deck": deck, "i": 0, "answered": [], "phase": "card", "msg": None, "answer_secs": 60}
+    with GLOCK:
+        GSTATE[chat_id] = st
+    head = ("🃏 صراحة وجرأة — الدرجة %d/3\n"
+            "كل كارت بيتعرض، واللي يرد عليه في الشات بياخد نقطتين. ٦ كروت." % int(cfg.get("intensity") or 1))
+    kb = [[{"text": "🃏 كارت تاني", "callback_data": "gm|card"}, {"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
+    st["msg"] = tg.send_get_id(chat_id, md_to_html(head + "\n\n" + deck[0]), html=True, keyboard=kb)
+
+
+def g_spicy_next(tg, assistant, chat_id, user_id):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "spicy":
+        return
+    if not _may_control(assistant, chat_id, st, user_id):
+        tg.send(chat_id, "اللي بدأ اللعبة أو المسؤول بس هما اللي يقدروا يقلبوا الكروت.")
+        return
+    st["i"] += 1
+    if st["i"] >= len(st["deck"]):
+        g_spicy_finish(tg, assistant, chat_id)
+        return
+    kb = [[{"text": "🃏 كارت تاني", "callback_data": "gm|card"}, {"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
+    tg.edit(chat_id, st["msg"], md_to_html("🃏 كارت %d/%d\n\n%s" % (st["i"] + 1, len(st["deck"]), st["deck"][st["i"]])), html=True, keyboard=kb)
+
+
+def g_spicy_note(tg, assistant, chat_id, user_id, name):
+    """أي رد في الشات على كارت شغال = مشاركة بنقطتين، مرة واحدة لكل كارت."""
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "spicy" or st.get("phase") != "card":
+        return False
+    key = "%s:%s" % (user_id, st["i"])
+    if key in st["answered"]:
+        return True
+    st["answered"].append(key)
+    st["players"][str(user_id)] = name
+    st["scores"][str(user_id)] = st["scores"].get(str(user_id), 0) + 2
+    assistant.db.add_points(chat_id, user_id, name, 2, 0)
+    return True
+
+
+def g_spicy_finish(tg, assistant, chat_id):
+    st = g_alive(chat_id)
+    if not st:
+        return
+    st["phase"] = "done"
+    scores = st.get("scores") or {}
+    names = {str(k): v for k, v in st["players"].items()}
+    lines = ["🃏 خلصت الكروت!"]
+    if scores:
+        for uid, pts in sorted(scores.items(), key=lambda kv: -kv[1]):
+            lines.append("• %s — %d" % (names.get(uid, "لاعب"), pts))
+    else:
+        lines.append("محدش رد على الكروت 😅")
+    kb = [[{"text": "🃏 تاني", "callback_data": "gm|spicy"}, {"text": "🎮 لعبة تانية", "callback_data": "gm|menu"}]]
+    tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+    g_stop(chat_id)
+
+
+def g_mystery_open(tg, assistant, chat_id, user_id, name):
+    cfg = g_cfg(assistant, chat_id)
+    if not cfg["enabled"]:
+        tg.send(chat_id, "الألعاب مقفولة في الجروب ده 🚫")
+        return
+    if g_alive(chat_id):
+        tg.send(chat_id, "فيه لعبة شغالة أصلاً — خلصوها الأول 🎮")
+        return
+    case = games2.mystery_case()
+    st = {"game": "mystery", "starter": str(user_id), "players": {str(user_id): name}, "scores": {},
+          "case": case, "clue": 1, "votes": {}, "phase": "clue", "msg": None}
+    with GLOCK:
+        GSTATE[chat_id] = st
+    body = ("🔍 %s\n\n%s\n\n🕵️ الدليل 1: %s" % (case["title"], case["setup"], case["clues"][0]))
+    kb = [[{"text": "🔍 دليل تاني", "callback_data": "gm|clue"}, {"text": "🗳️ صوّت", "callback_data": "gm|vote"}],
+          [{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
+    st["msg"] = tg.send_get_id(chat_id, md_to_html(body), html=True, keyboard=kb)
+
+
+def g_mystery_clue(tg, assistant, chat_id, user_id):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "mystery":
+        return
+    case = st["case"]
+    if st["clue"] >= len(case["clues"]):
+        tg.send(chat_id, "مفيش أدلة تانية — وقت التصويت 🗳️")
+        return
+    st["clue"] += 1
+    body = "🔍 %s\n\n🕵️ الدليل %d: %s" % (case["title"], st["clue"], case["clues"][st["clue"] - 1])
+    kb = [[{"text": "🔍 دليل تاني", "callback_data": "gm|clue"}, {"text": "🗳️ صوّت", "callback_data": "gm|vote"}],
+          [{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
+    if st["clue"] >= len(case["clues"]):
+        kb = [[{"text": "🗳️ صوّت", "callback_data": "gm|vote"}], [{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
+    tg.edit(chat_id, st["msg"], md_to_html(body), html=True, keyboard=kb)
+
+
+def g_mystery_vote(tg, assistant, chat_id, user_id):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "mystery":
+        return
+    if st.get("phase") == "voting":
+        return
+    st["phase"] = "voting"
+    case = st["case"]
+    kb = [[{"text": s, "callback_data": "gv|%d" % i}] for i, s in enumerate(case["suspects"])]
+    kb.append([{"text": "🔎 اكشف الإجابة", "callback_data": "gm|reveal"}])
+    tg.send_get_id(chat_id, md_to_html("🗳️ مين الفاعل في رأيكم؟ كل واحد يصوّت مرة."), html=True, keyboard=kb)
+
+
+def g_mystery_pick(tg, assistant, chat_id, user_id, name, idx):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "mystery" or st.get("phase") != "voting":
+        return
+    case = st["case"]
+    try:
+        pick = case["suspects"][int(idx)]
+    except Exception:
+        return
+    st["votes"][str(user_id)] = pick
+    st["players"][str(user_id)] = name
+    tg.call("answerCallbackQuery", {"callback_query_id": None, "text": "صوتك اتسجل: %s" % pick})
+
+
+def g_mystery_reveal(tg, assistant, chat_id, user_id):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "mystery":
+        return
+    case = st["case"]
+    votes = st.get("votes") or {}
+    tally = {}
+    for pick in votes.values():
+        tally[pick] = tally.get(pick, 0) + 1
+    lines = ["🔎 الفاعل هو: %s" % case["culprit"], case["explain"], ""]
+    if tally:
+        lines.append("الأصوات: " + "، ".join("%s %d" % (k, v) for k, v in sorted(tally.items(), key=lambda kv: -kv[1])))
+    winners = [uid for uid, pick in votes.items() if pick == case["culprit"]]
+    names = {str(k): v for k, v in st["players"].items()}
+    if winners:
+        for uid in winners:
+            assistant.db.add_points(chat_id, uid, names.get(uid, "لاعب"), 5, 1)
+        lines.append("✅ اللي عرفوا: " + "، ".join(names.get(u, "لاعب") for u in winners) + " (+5 نقط)")
+    else:
+        lines.append("محدش عرف 😅")
+    st["phase"] = "done"
+    kb = [[{"text": "🔍 قضية تانية", "callback_data": "gm|mystery"}, {"text": "🎮 لعبة تانية", "callback_data": "gm|menu"}]]
+    tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+    g_stop(chat_id)
+
+
+def g_daily(tg, assistant, chat_id, user_id, name):
+    import datetime
+    day = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    idx = int(day.replace("-", "")) % len(games2.DAILY_QUESTIONS)
+    q = games2.daily_question(idx)
+    st = {"game": "daily", "starter": str(user_id), "players": {}, "scores": {}, "day": day,
+          "q": q, "phase": "play", "msg": None, "answer_secs": 60}
+    with GLOCK:
+        GSTATE[chat_id] = st
+    kb = [[{"text": c, "callback_data": "gd|%d" % i}] for i, c in enumerate(q["choices"])]
+    kb.append([{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}])
+    st["msg"] = tg.send_get_id(chat_id, md_to_html("🎯 تحدي اليوم\n\n%s\n\nمحاولة واحدة لكل واحد." % q["q"]), html=True, keyboard=kb)
+
+
+def g_daily_answer(tg, assistant, chat_id, user_id, name, idx):
+    st = g_alive(chat_id)
+    if not st or st.get("game") != "daily" or st.get("phase") != "play":
+        return
+    q = st["q"]
+    try:
+        pick = q["choices"][int(idx)]
+    except Exception:
+        return
+    ok = pick == q["answer"]
+    first = assistant.db.daily_answer(chat_id, user_id, st["day"], ok)
+    if not first:
+        tg.call("answerCallbackQuery", {"callback_query_id": None, "text": "جربت النهاردة خلاص ✅"})
+        return
+    if ok:
+        assistant.db.add_points(chat_id, user_id, name, 5, 0)
+        st["scores"][str(user_id)] = 5
+    days = assistant.db.days_played(chat_id, user_id)
+    if days >= 7:
+        assistant.db.add_badge(chat_id, user_id, "streak")
+    cnt = assistant.db.daily_count(chat_id, st["day"])
+    tail = "✅ صح — %s" % q["why"] if ok else "❌ غلط — الإجابة: %s (%s)" % (q["answer"], q["why"])
+    tg.send(chat_id, "%s: %s\n%s\nاللي جاوبوا النهاردة: %d (%d صح)" % (name, tail.split(chr(10))[0], "", cnt["players"], cnt["correct"]))
+
+
+def g_badges_screen(tg, assistant, chat_id):
+    rows = assistant.db.top_scores(chat_id, 7)
+    if not rows:
+        tg.send(chat_id, "مفيش نقاط لسه — العبوا الأول 🎮")
+        return
+    lines = ["🎖️ الترتيب والشارات:"]
+    for i, r in enumerate(rows, 1):
+        bs = assistant.db.badges_of(chat_id, r["user_id"])
+        marks = " ".join(games2.BADGES[b][0] for b in bs if b in games2.BADGES)
+        lines.append("%d) %s — %d نقطة (مستوى %d) %s" % (i, r["name"] or "لاعب", r["points"], games.level_of(r["points"]), marks))
+    lines.append("")
+    lines.append("الشارات: 🥇 أول فوز · 🏅 خمس انتصارات · 💎 جولة كاملة · 🔥 سبعة أيام")
+    tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True)
 
 
 def g_rules(game):
@@ -3834,6 +4143,7 @@ def g_answer(tg, assistant, chat_id, user_id, name, idx):
     left = max(0, int(st["deadline"] - time.time()))
     pts = games.points_for(True, True, left)
     st["scores"][str(user_id)] = st["scores"].get(str(user_id), 0) + pts
+    st.setdefault("hits", []).append("%s:%s" % (user_id, st["round"]))
     assistant.db.add_points(chat_id, user_id, name, pts, 1)
     extra = ("\n" + rnd.get("why", "")) if rnd.get("why") else ""
     tg.edit(chat_id, st["msg"], md_to_html("✅ %s جابها: %s\n+%d نقطة%s" % (name, rnd["answer"], pts, extra)), html=True)
@@ -3856,6 +4166,19 @@ def g_finish(tg, assistant, chat_id):
             lines.append("• %s — %d" % (names.get(uid, "?"), pts))
     else:
         lines.append("محدش جاب نقطة الجولة دي 😅")
+    earned = []
+    for uid in (scores or {}):
+        try:
+            sc = assistant.db.score_of(chat_id, int(uid))
+            perfect = len([h for h in st.get("hits", []) if h.startswith(str(uid) + ":")]) >= GAME_ROUNDS
+            for b in games2.badges_for(wins=sc["wins"], perfect=perfect):
+                if assistant.db.add_badge(chat_id, int(uid), b):
+                    earned.append("%s: %s" % (names.get(str(uid), "لاعب"), games2.badge_label(b)))
+        except Exception:
+            continue
+    if earned:
+        lines.append("")
+        lines.append("🎖️ شارات جديدة: " + "، ".join(earned))
     kb = [[{"text": "🔁 تاني", "callback_data": "gm|new|%s" % st["game"]}, {"text": "🎮 لعبة تانية", "callback_data": "gm|menu"}]]
     tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
     g_stop(chat_id)
@@ -4097,6 +4420,7 @@ def g_cfg_screen(tg, assistant, chat_id):
     kb = [[{"text": "🔓 اقفل/افتح", "callback_data": "gm|tgl|enabled"}],
           [{"text": "👤 مين يبدأ", "callback_data": "gm|tgl|who"}],
           [{"text": "⏱️ وقت الإجابة", "callback_data": "gm|tgl|answer_secs"}],
+          [{"text": "🃏 درجة الجرأة: %d/3" % int(cfg.get("intensity") or 1), "callback_data": "gm|tgl|intensity"}],
           [{"text": "↩️ رجوع", "callback_data": "gm|menu"}]]
     tg.send_get_id(chat_id, md_to_html(txt), html=True, keyboard=kb)
 
@@ -5464,6 +5788,10 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send(chat_id, reply)
             print("TIMING chat=%s command total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
             return
+        try:
+            g_spicy_note(tg, assistant, chat_id, (msg.get("from") or {}).get("id") or 0, (msg.get("from") or {}).get("first_name") or "لاعب")
+        except Exception:
+            pass
         bi = bare_intent(text)
         if not bi and looks_like_request(text):
             bi = model_intent(assistant, text)
