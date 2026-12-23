@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-9"
+BUILD = "games-11"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3409,6 +3409,30 @@ COMMANDS = [
 ]
 
 ADMIN_COMMANDS = [("admin", "لوحة المسؤول")]
+
+
+
+def routed_commands():
+    """الأوامر اللي ليها راوت فعلي في دالة command (و/del ليها راوت في مسار النص)."""
+    src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    body = src.split("\n    def command(self, chat_id, text):", 1)[-1]
+    body = body.split("\n    def ", 1)[0]
+    found = set(x.lstrip("/") for x in _re.findall(r'"(/[a-zA-Z]+)"', body))
+    for extra in ("del",):
+        if '"/%s"' % extra in src:
+            found.add(extra)
+    return found
+
+
+def check_command_routes():
+    """أي أمر في القايمة المسجلة من غير راوت بيتلوج بصوت عالي وقت الإقلاع."""
+    have = routed_commands()
+    missing = [c for c, _ in COMMANDS if c not in have]
+    if missing:
+        print("CMD-ROUTE-MISSING %s" % ",".join(missing), flush=True)
+    else:
+        print("CMD-ROUTE ok=%d/%d" % (len(COMMANDS), len(COMMANDS)), flush=True)
+    return missing
 
 
 def menu_root(is_admin=False):
@@ -4793,6 +4817,14 @@ class Assistant:
                 return "الأمر ده للمسؤول بس."
             self.tg.send_get_id(chat_id, "لوحة المسؤول:", keyboard=menu_admin())
             return None
+        if cmd == "/del":
+            return "ردّ على الرسالة اللي عايز تمسحها واكتب /del."
+        if cmd == "/download":
+            self.tg.send_get_id(chat_id, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
+            return None
+        if cmd == "/quran":
+            quran_screen(self.tg, chat_id)
+            return None
         if cmd in ("/games", "/العاب", "/ألعاب"):
             self.tg.send_get_id(chat_id, "🎮 اختار لعبة:", keyboard=g_menu(chat_id))
             return None
@@ -5338,6 +5370,7 @@ def main():
     try:
         tg.admin_chat = assistant.admin_id or 0
         setup_commands(tg)
+        check_command_routes()
     except Exception:
         traceback.print_exc()
 
