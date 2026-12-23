@@ -315,9 +315,25 @@ class Store:
         self._migrate()
         if self.turso:
             try:
+                self.ensure_turso_schema()
+            except Exception as e:
+                print("TURSO-SCHEMA-FAIL %s" % str(e)[:150], flush=True)
+            try:
                 self.restore_from_turso()
             except Exception as e:
                 print("TURSO-RESTORE-FAIL %s" % str(e)[:150], flush=True)
+
+    def ensure_turso_schema(self):
+        """بينشئ الجداول على Turso أول مرة، بنفس تعريف SQLite."""
+        stmts = [x.strip() for x in SCHEMA.split(";") if x.strip()]
+        made = 0
+        for st in stmts:
+            try:
+                self.turso.execute(st)
+                made += 1
+            except Exception as e:
+                print("TURSO-DDL-FAIL %s %s" % (st.split()[5] if len(st.split()) > 5 else "?", str(e)[:90]), flush=True)
+        print("TURSO-SCHEMA ok=%d/%d" % (made, len(stmts)), flush=True)
 
     def restore_from_turso(self):
         """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
@@ -2583,7 +2599,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "turso-1"
+BUILD = "turso-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
