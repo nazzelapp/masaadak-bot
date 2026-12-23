@@ -3276,7 +3276,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "stream-1"
+BUILD = "fast-2"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3385,6 +3385,7 @@ class LiveMessage:
         self.last_t = 0.0
         self.last_html = ""
         self.edits = 0
+        self.t_start = time.time()
 
     def stage(self, text):
         if not self.mid:
@@ -3421,6 +3422,8 @@ class LiveMessage:
             self.last_t = now
             self.last_html = html
             self.edits += 1
+            if self.edits == 1:
+                print("LIVE first_text=%dms chat=%s" % (int((now - self.t_start) * 1000), self.chat_id), flush=True)
 
     def finish(self, raw, keyboard=None):
         chunks = md_chunks(raw)
@@ -3475,7 +3478,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
             assistant.db.add_message(mem, "assistant", cached)
             LiveMessage(tg, chat_id, mid).finish(cached, answer_keyboard())
             return cached
-    messages = assistant.db.history(mem, 8)
+    hist_n = 6 if len(text or "") < 60 else 8  # سؤال قصير مش محتاج تاريخ طويل
+    messages = assistant.db.history(mem, hist_n)
     system = assistant.system_prompt(mem)
     live = LiveMessage(tg, chat_id, mid)
     if not live.mid:
@@ -4777,7 +4781,7 @@ def quran_screen(tg, chat_id):
 # ---------------------------------------------------------------- طبقة التعلّم (مرحلة أولى)
 def knowledge_block(assistant):
     """المعرفة العامة اللي اتوافق عليها بس. المعلّقة مبتظهرش في أي إجابة."""
-    rows = assistant.db.knowledge_approved(20)
+    rows = assistant.db.knowledge_approved(10)
     if not rows:
         return ""
     lines = ["- %s%s" % (r["entry"], (" (المصدر: %s)" % r["source"]) if r["source"] else "") for r in rows]
@@ -5571,7 +5575,7 @@ class Assistant:
 
     # ---- الذاكرة كاملة في البرومبت ----
     def system_prompt(self, chat_id):
-        facts = self.db.facts(chat_id)[-20:]
+        facts = self.db.facts(chat_id)[-10:]
         memory = "\n".join("- %s" % text for _, text in facts) or "- (لسه فاضي)"
         # البروفايل بتاع صاحب البوت بس، ومش بيظهر لحد تاني في جروب
         profile = (self.db.get_setting("profile") or "") if getattr(self, "scope_owner", True) else ""
