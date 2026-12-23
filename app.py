@@ -126,6 +126,26 @@ CREATE TABLE IF NOT EXISTS messages (
   content TEXT NOT NULL,
   ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS knowledge (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry TEXT NOT NULL,
+  source TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_by INTEGER,
+  created_at TEXT,
+  approved_by INTEGER,
+  approved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER,
+  message_id INTEGER,
+  rating TEXT,
+  note TEXT,
+  answer TEXT,
+  created_at TEXT
+);
 CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   chat_id INTEGER NOT NULL,
@@ -412,6 +432,10 @@ class Store:
                 self.db.execute("ALTER TABLE facts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
             if "superseded_by" not in fcols:
                 self.db.execute("ALTER TABLE facts ADD COLUMN superseded_by INTEGER")
+            kcols = [r[1] for r in self.db.execute("PRAGMA table_info(facts)")]
+            if "scope" not in kcols:
+                self.db.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'")
+            self.db.commit()
             gcols = [r[1] for r in self.db.execute("PRAGMA table_info(game_settings)")]
             if gcols and "intensity" not in gcols:
                 self.db.execute("ALTER TABLE game_settings ADD COLUMN intensity INTEGER NOT NULL DEFAULT 1")
@@ -732,6 +756,88 @@ class Store:
                 "FROM daily_answers d LEFT JOIN game_scores g ON g.chat_id=d.chat_id AND g.user_id=d.user_id "
                 "WHERE d.chat_id=? AND d.day>=? GROUP BY d.user_id ORDER BY s DESC LIMIT ?",
                 (chat_id, since_day, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------- التعلّم: معرفة وتقييم ----------
+    def add_knowledge(self, entry, source="", created_by=0, status="pending"):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO knowledge (entry, source, status, created_by, created_at) VALUES (?,?,?,?,?)",
+                (entry.strip(), (source or "").strip(), status, created_by, now_str()),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def knowledge_pending(self, limit=20):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, entry, source, created_at FROM knowledge WHERE status='pending' ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def knowledge_approved(self, limit=20):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, entry, source FROM knowledge WHERE status='approved' ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def approve_knowledge(self, kid, by=0, ok=True):
+        with self.lock:
+            self.db.execute(
+                "UPDATE knowledge SET status=?, approved_by=?, approved_at=? WHERE id=?",
+                ("approved" if ok else "rejected", by, now_str(), kid),
+            )
+            self.db.commit()
+            row = self.db.execute("SELECT status FROM knowledge WHERE id=?", (kid,)).fetchone()
+        return row["status"] if row else None
+
+    def knowledge_count(self):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT sum(status='approved') a, sum(status='pending') p, count(*) t FROM knowledge"
+            ).fetchone()
+        return {"approved": row["a"] or 0, "pending": row["p"] or 0, "total": row["t"] or 0}
+
+    def add_feedback(self, chat_id, user_id, message_id, rating, note="", answer=""):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO feedback (chat_id, user_id, message_id, rating, note, answer, created_at) VALUES (?,?,?,?,?,?,?)",
+                (chat_id, user_id, message_id, rating, (note or "")[:500], (answer or "")[:500], now_str()),
+            )
+            self.db.commit()
+
+    def set_feedback_note(self, chat_id, user_id, note):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT id FROM feedback WHERE chat_id=? AND user_id=? ORDER BY id DESC LIMIT 1", (chat_id, user_id)
+            ).fetchone()
+            if not row:
+                return False
+            self.db.execute("UPDATE feedback SET note=? WHERE id=?", ((note or "")[:500], row["id"]))
+            self.db.commit()
+        return True
+
+    def feedback_stats(self, since_day=None):
+        q = "SELECT rating, count(*) c FROM feedback"
+        args = ()
+        if since_day:
+            q += " WHERE created_at >= ?"
+            args = (since_day,)
+        q += " GROUP BY rating"
+        with self.lock:
+            rows = self.db.execute(q, args).fetchall()
+        out = {"up": 0, "down": 0, "total": 0}
+        for r in rows:
+            out[r["rating"]] = r["c"]
+            out["total"] += r["c"]
+        return out
+
+    def feedback_notes(self, limit=10):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT chat_id, rating, note, created_at FROM feedback WHERE note != '' ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -3137,7 +3243,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "wave2-2"
+BUILD = "learn-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3232,7 +3338,7 @@ def md_chunks(text, limit=3400):
 
 
 def answer_keyboard():
-    return [[{"text": "🔄 تاني", "callback_data": "rg"}, {"text": "✏️ عدّل", "callback_data": "ed"}]]
+    return feedback_keyboard()
 
 
 class LiveMessage:
@@ -3415,6 +3521,35 @@ def handle_callback(tg, assistant, cq):
                     tg.send(chat_id, "النسخة دي قديمة — افتح /help وأنا أوريك اللي شغال دلوقتي.")
                 else:
                     open_feature(tg, assistant, chat_id, parts[3])
+            return
+        if data.startswith("fb|"):
+            rating = "up" if data.split("|")[1] == "up" else "down"
+            take_feedback(assistant, chat_id, uid, rating)
+            if rating == "up":
+                tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "شكراً 🫡"})
+            else:
+                assistant.db.set_setting("fbnote:%s:%s" % (chat_id, uid), "1")
+                tg.send(chat_id, "آسف — اكتب بالرد هنا إيه اللي كان غلط وأنا هسجله.")
+            return
+        if data.startswith("kn|"):
+            if not is_admin(assistant, chat_id, uid):
+                tg.send(chat_id, "ده للمسؤول بس.")
+                return
+            _, act, kid = data.split("|")
+            status = assistant.db.approve_knowledge(int(kid), uid, act == "ok")
+            tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "اتعتمد ✅" if status == "approved" else "اترفض ❌"})
+            return
+        if data == "adm|know":
+            if not is_admin(assistant, chat_id, uid):
+                tg.send(chat_id, "ده للمسؤول بس.")
+                return
+            knowledge_screen(tg, assistant, chat_id)
+            return
+        if data == "adm|report":
+            if not is_admin(assistant, chat_id, uid):
+                tg.send(chat_id, "ده للمسؤول بس.")
+                return
+            tg.send(chat_id, weekly_report_text(assistant))
             return
         if data == "upd|off":
             assistant.db.set_muted(chat_id, 1)
@@ -3775,6 +3910,7 @@ def menu_dl():
 
 def menu_admin():
     return [[{"text": "📊 إحصائيات", "callback_data": "adm|stats"}, {"text": "🔔 رسالة تحديث", "callback_data": "adm|announce"}],
+            [{"text": "📚 المعرفة المعلقة", "callback_data": "adm|know"}, {"text": "📈 تقرير الأسبوع", "callback_data": "adm|report"}],
             [{"text": "🔄 مزامنة البيانات", "callback_data": "adm|sync"}, {"text": "🗑️ امسح محادثتي", "callback_data": "adm|wipe"}],
             [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
 
@@ -4587,6 +4723,92 @@ def quran_screen(tg, chat_id):
                             "text": "📖 القرآن — اختار سورة من اللي تحت، أو اكتب اسمها أو رقمها (مثال: يس أو 36).",
                             "reply_markup": {"inline_keyboard": kb}})
 
+# ---------------------------------------------------------------- طبقة التعلّم (مرحلة أولى)
+def knowledge_block(assistant):
+    """المعرفة العامة اللي اتوافق عليها بس. المعلّقة مبتظهرش في أي إجابة."""
+    rows = assistant.db.knowledge_approved(20)
+    if not rows:
+        return ""
+    lines = ["- %s%s" % (r["entry"], (" (المصدر: %s)" % r["source"]) if r["source"] else "") for r in rows]
+    return "\n\nمعرفة عامة متأكد منها (استخدمها لو ليها علاقة، ومتقولهاش كأنها معلومة عن المستخدم):\n" + "\n".join(lines)
+
+
+def feedback_keyboard():
+    return [[{"text": "👍", "callback_data": "fb|up"}, {"text": "👎", "callback_data": "fb|dn"}],
+            [{"text": "🔄 تاني", "callback_data": "rg"}, {"text": "✏️ عدّل", "callback_data": "ed"}]]
+
+
+def last_answer(assistant, chat_id):
+    try:
+        hist = assistant.db.history(assistant.mem_for(chat_id), 6)
+        for m in reversed(hist):
+            if m.get("role") == "assistant":
+                return (m.get("content") or "")[:400]
+    except Exception:
+        pass
+    return ""
+
+
+def take_feedback(assistant, chat_id, user_id, rating):
+    ans = last_answer(assistant, chat_id)
+    assistant.db.add_feedback(chat_id, user_id, 0, rating, "", ans)
+    return ans
+
+
+def weekly_report_text(assistant):
+    """تقرير أسبوعي من الأرقام اللي الستور بيحسبها فعلاً."""
+    import datetime
+    since = (datetime.datetime.utcnow() - datetime.timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    fb = assistant.db.feedback_stats(since)
+    kn = assistant.db.knowledge_count()
+    st = assistant.db.stats() if hasattr(assistant.db, "stats") else {}
+    lines = ["📈 تقرير الأسبوع"]
+    for key, label in (("messages", "رسائل"), ("facts", "حقائق محفوظة"), ("chats", "شاتات"), ("reminders", "تذكيرات")):
+        if key in st:
+            lines.append("• %s: %d" % (label, st[key]))
+    lines.append("• تقييمات: 👍 %d · 👎 %d" % (fb["up"], fb["down"]))
+    lines.append("• معرفة: %d معتمدة · %d مستنية موافقة" % (kn["approved"], kn["pending"]))
+    notes = assistant.db.feedback_notes(5)
+    if notes:
+        lines.append("• آخر الملاحظات:")
+        for n in notes:
+            lines.append("   – %s: %s" % ("👎" if n["rating"] == "down" else "👍", n["note"][:80]))
+    return "\n".join(lines)
+
+
+def maybe_weekly_report(assistant, tg, owner_id):
+    """مرة كل ٧ أيام، لصاحب البوت بس — مش للمستخدمين."""
+    import datetime
+    last = assistant.db.get_setting("report:last") or ""
+    now = datetime.datetime.utcnow()
+    if last:
+        try:
+            if (now - datetime.datetime.strptime(last, "%Y-%m-%d %H:%M:%S")).days < 7:
+                return False
+        except Exception:
+            pass
+    if not owner_id:
+        return False
+    tg.send(owner_id, weekly_report_text(assistant))
+    assistant.db.set_setting("report:last", now.strftime("%Y-%m-%d %H:%M:%S"))
+    print("WEEKLY-REPORT sent to owner", flush=True)
+    return True
+
+
+def knowledge_screen(tg, assistant, chat_id):
+    rows = assistant.db.knowledge_pending(10)
+    kn = assistant.db.knowledge_count()
+    if not rows:
+        tg.send(chat_id, "مفيش معرفة مستنية موافقة.\nمعتمدة: %d · معلّقة: %d" % (kn["approved"], kn["pending"]))
+        return
+    tg.send(chat_id, "📚 مستني موافقتك (%d معتمدة · %d معلّقة):" % (kn["approved"], kn["pending"]))
+    for r in rows:
+        kb = [[{"text": "✅ اعتمد", "callback_data": "kn|ok|%d" % r["id"]},
+               {"text": "❌ ارفض", "callback_data": "kn|no|%d" % r["id"]}]]
+        src = ("\nالمصدر: %s" % r["source"]) if r["source"] else ""
+        tg.send_get_id(chat_id, md_to_html("#%d — %s%s" % (r["id"], r["entry"], src)), html=True, keyboard=kb)
+
+
 def g_top(tg, assistant, chat_id):
     rows = assistant.db.top_scores(chat_id, 7)
     if not rows:
@@ -5306,7 +5528,7 @@ class Assistant:
         return SYSTEM_PROMPT.format(
             now=clock_facts(),
             tools=TOOLS_SPEC,
-        ) + extra + "\n\nحقائق محفوظة:\n" + memory
+        ) + extra + "\n\nحقائق محفوظة:\n" + memory + knowledge_block(self)
 
     # ---- تنفيذ أداة ----
     PRIVATE_TOOLS = ("download_file", "set_reminder", "list_reminders", "remember", "forget")
@@ -5668,6 +5890,45 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/learnprobe"):
+                import urllib.parse as _up3
+
+                qs = _up3.parse_qs(_up3.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        act = qs.get("do", [""])[0]
+                        chat = int(qs.get("chat", ["0"])[0] or 0) or getattr(assistant, "owner_id", 0) or 0
+                        if act == "add":
+                            kid = db.add_knowledge(qs.get("entry", [""])[0], qs.get("source", ["probe"])[0], chat)
+                            out = {"ok": True, "id": kid, "status": "pending"}
+                        elif act == "approve":
+                            out = {"ok": True, "status": db.approve_knowledge(int(qs.get("id", ["0"])[0]), chat, True)}
+                        elif act == "block":
+                            out = {"ok": True, "block": knowledge_block(assistant), "has_knowledge": bool(db.knowledge_approved(1))}
+                        elif act == "prompt":
+                            sp = assistant.system_prompt(assistant.mem_for(chat))
+                            out = {"ok": True, "prompt_has_approved": bool([r for r in db.knowledge_approved(20) if r["entry"] in sp]),
+                                   "prompt_has_pending": bool([r for r in db.knowledge_pending(20) if r["entry"] in sp]),
+                                   "prompt_len": len(sp)}
+                        elif act == "fb":
+                            db.add_feedback(chat, chat, 0, qs.get("rating", ["down"])[0], qs.get("note", [""])[0], "probe answer")
+                            out = {"ok": True, "stats": db.feedback_stats()}
+                        elif act == "report":
+                            out = {"ok": True, "report": weekly_report_text(assistant)}
+                        else:
+                            out = {"ok": True, "stats": db.stats(), "knowledge": db.knowledge_count(), "feedback": db.feedback_stats()}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/kv"):
                 import urllib.parse as _up
 
@@ -5981,6 +6242,11 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             g_spicy_note(tg, assistant, chat_id, (msg.get("from") or {}).get("id") or 0, (msg.get("from") or {}).get("first_name") or "لاعب")
         except Exception:
             pass
+        if assistant.db.get_setting("fbnote:%s:%s" % (chat_id, (msg.get("from") or {}).get("id") or 0)):
+            assistant.db.set_setting("fbnote:%s:%s" % (chat_id, (msg.get("from") or {}).get("id") or 0), "")
+            if assistant.db.set_feedback_note(chat_id, (msg.get("from") or {}).get("id") or 0, text):
+                tg.send(chat_id, "اتسجلت الملاحظة، شكراً 🫡")
+                return
         bi = bare_intent(text)
         if not bi and looks_like_request(text):
             bi = model_intent(assistant, text)
@@ -6112,6 +6378,7 @@ def main():
     print("self-ping on %s" % self_url, flush=True)
 
     threading.Thread(target=lambda: (time.sleep(15), announce_update(db, tg, assistant)), daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(25), maybe_weekly_report(assistant, tg, assistant.owner_id)), daemon=True).start()
 
     offset = 0
     while True:
