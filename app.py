@@ -3259,6 +3259,12 @@ def split_text(text, limit=3800):
         return [text]
     parts, buf = [], ""
     for line in text.split("\n"):
+        if len(line) > limit:  # سطر طويل قوي: نقسمه عند آخر مسافة
+            while len(line) > limit:
+                cut = line.rfind(" ", 0, limit)
+                cut = cut if cut > limit // 2 else limit
+                parts.append(line[:cut])
+                line = line[cut:].lstrip()
         if len(buf) + len(line) + 1 > limit:
             parts.append(buf)
             buf = line
@@ -3270,8 +3276,8 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "typing-3"
-LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
+BUILD = "stream-1"
+LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
 # ---------------------------------------------------------------- تنسيق تليجرام
@@ -3472,6 +3478,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     messages = assistant.db.history(mem, 8)
     system = assistant.system_prompt(mem)
     live = LiveMessage(tg, chat_id, mid)
+    if not live.mid:
+        live.mid = tg.send_get_id(chat_id, "…")  # نفس الرسالة هتتحول لنص الرد
     answer = ""
     last_at = time.time()
     for _ in range(3):
