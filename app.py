@@ -6,7 +6,7 @@
 # الملفات بقت ملف واحد: الأسماء دي بتشاور على نفس الموديول عشان الكود القديم يشتغل زي ما هو
 import sys as _sys
 _self = _sys.modules[__name__]
-brain = memory_brain = net = store = tools_impl = webui = media = _self
+brain = memory_brain = net = store = games = tools_impl = webui = media = _self
 
 
 # ======================================================================
@@ -160,6 +160,28 @@ CREATE TABLE IF NOT EXISTS chats (
     last_seen TEXT,
     muted_updates INTEGER NOT NULL DEFAULT 0,
     announced TEXT
+);
+CREATE TABLE IF NOT EXISTS game_scores (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  name TEXT,
+  points INTEGER NOT NULL DEFAULT 0,
+  plays INTEGER NOT NULL DEFAULT 0,
+  wins INTEGER NOT NULL DEFAULT 0,
+  updated TEXT,
+  PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS game_settings (
+  chat_id INTEGER PRIMARY KEY,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  who TEXT NOT NULL DEFAULT 'all',
+  answer_secs INTEGER NOT NULL DEFAULT 30
+);
+CREATE TABLE IF NOT EXISTS game_sessions (
+  chat_id INTEGER PRIMARY KEY,
+  game TEXT,
+  state TEXT,
+  updated TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -587,6 +609,69 @@ class Store:
             self.db.execute("UPDATE chats SET muted_updates=? WHERE chat_id=?", (1 if muted else 0, chat_id))
             self.db.commit()
 
+    # ---------- الألعاب ----------
+    def g_settings(self, chat_id):
+        with self.lock:
+            row = self.db.execute("SELECT enabled, who, answer_secs FROM game_settings WHERE chat_id=?", (chat_id,)).fetchone()
+        if not row:
+            return {"enabled": 1, "who": "all", "answer_secs": 30}
+        return {"enabled": row["enabled"], "who": row["who"], "answer_secs": row["answer_secs"]}
+
+    def set_g_setting(self, chat_id, key, value):
+        if key not in ("enabled", "who", "answer_secs"):
+            return False
+        cur = self.g_settings(chat_id)
+        cur[key] = value
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO game_settings (chat_id, enabled, who, answer_secs) VALUES (?,?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET enabled=excluded.enabled, who=excluded.who, answer_secs=excluded.answer_secs",
+                (chat_id, int(cur["enabled"]), cur["who"], int(cur["answer_secs"])),
+            )
+            self.db.commit()
+        return True
+
+    def add_points(self, chat_id, user_id, name, pts=0, win=0):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO game_scores (chat_id, user_id, name, points, plays, wins, updated) VALUES (?,?,?,?,1,?,?) "
+                "ON CONFLICT(chat_id, user_id) DO UPDATE SET points=points+?, plays=plays+1, wins=wins+?, name=excluded.name, updated=excluded.updated",
+                (chat_id, user_id, name, pts, win, now_str(), pts, win),
+            )
+            self.db.commit()
+
+    def score_of(self, chat_id, user_id):
+        with self.lock:
+            row = self.db.execute("SELECT points, plays, wins FROM game_scores WHERE chat_id=? AND user_id=?", (chat_id, user_id)).fetchone()
+        return dict(row) if row else {"points": 0, "plays": 0, "wins": 0}
+
+    def top_scores(self, chat_id, limit=5):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT user_id, name, points, wins FROM game_scores WHERE chat_id=? ORDER BY points DESC LIMIT ?",
+                (chat_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_session(self, chat_id, game, state):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO game_sessions (chat_id, game, state, updated) VALUES (?,?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET game=excluded.game, state=excluded.state, updated=excluded.updated",
+                (chat_id, game, state, now_str()),
+            )
+            self.db.commit()
+
+    def get_session(self, chat_id):
+        with self.lock:
+            row = self.db.execute("SELECT game, state FROM game_sessions WHERE chat_id=?", (chat_id,)).fetchone()
+        return dict(row) if row else None
+
+    def clear_session(self, chat_id):
+        with self.lock:
+            self.db.execute("DELETE FROM game_sessions WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+
     def stats(self):
         """أرقام حقيقية من القاعدة للوحة المسؤول."""
         out = {}
@@ -616,6 +701,208 @@ class Store:
                 (key, str(value)),
             )
             self.db.commit()
+
+# ======================================================================
+# من الملف: games.py
+# ======================================================================
+"""الألعاب: المحتوى والمنطق. الحالة بتتخزن في store، والبوت بيتكلم مع اللاعبين."""
+import random
+
+# ---------------- خمن الكلمة ----------------
+# (الكلمة، تلميح)
+WORDS = [
+    ("القاهرة", "عاصمة مصر وفيها برج القاهرة"),
+    ("الإسكندرية", "مدينة على البحر المتوسط وفيها مكتبة كبيرة"),
+    ("الأهرامات", "أحد عجائب الدنيا القديمة"),
+    ("النيل", "أطول نهر في العالم"),
+    ("الصحراء", "رمال واسعة وقليلة المطر"),
+    ("المدرسة", "مكان بيتعلم فيه الطلبة"),
+    ("المستشفى", "مكان بيعالج المرضى"),
+    ("المطار", "مكان الطيارات بتهبط وتقوم منه"),
+    ("القطر", "بيمشي على قضبان حديد"),
+    ("المطبخ", "مكان الطبخ في البيت"),
+    ("الشمس", "نجم بيطلع في النهار"),
+    ("القمر", "بيبان في السما بالليل"),
+    ("المطر", "مياه بتنزل من السحاب"),
+    ("الثلج", "مياه متجمدة وبيضة"),
+    ("الجبل", "مرتفع عالي عن الأرض"),
+    ("البحر", "مسطح مياه مالح"),
+    ("الكتاب", "أوراق مربوطة بنقراها"),
+    ("القلم", "بنكتب بيه"),
+    ("التليفون", "بنكلم بيه اللي بعيد"),
+    ("الساعة", "بتقولك الوقت"),
+    ("المفتاح", "بيفتح الباب"),
+    ("الشباك", "بنشوف منه بره البيت"),
+    ("المغرب", "وقت غروب الشمس"),
+    ("الشتا", "فصل البرد والمطر"),
+    ("الصيف", "فصل الحر"),
+    ("الطبيب", "بيعاين ويوصف الدوا"),
+    ("المهندس", "بيرسم ويبني المشاريع"),
+    ("الفلاح", "بيزرع الأرض"),
+    ("الصياد", "بيرمي الشبكة في البحر"),
+    ("النجار", "بيشتغل في الخشب"),
+    ("القهوة", "مشروب أسود ساخن"),
+    ("الشاي", "مشروب ساخن بلون بني فاتح"),
+    ("العسل", "حلو وبيعمله النحل"),
+    ("الليمون", "حامض وبيتحط في الشاي"),
+    ("البطيخ", "فاكهة صيفية حمرا من جوه"),
+    ("العنب", "فاكهة بتتعمل منها زبيب"),
+    ("الفراولة", "فاكهة حمرا صغيرة بنقط"),
+    ("المسجد", "مكان الصلاة"),
+    ("الحديقة", "مكان فيه زرع وأشجار"),
+    ("الفيل", "أكبر حيوان بري وله خرطوم"),
+    ("الأسد", "ملك الغابة"),
+    ("القطة", "بتموء ومشهورة بالنضافة"),
+    ("النحلة", "بتعمل العسل"),
+    ("الفراشة", "حشرة ملونة بتحط على الورد"),
+    ("الحصان", "بيجري بسرعة وبيتركب"),
+]
+
+# ---------------- صح أم غلط ----------------
+# (عبارة، الإجابة الصحيحة True/False، توضيح)
+TRUE_FALSE = [
+    ("القاهرة هي عاصمة مصر", True, "أيوه، القاهرة هي العاصمة"),
+    ("النيل أطول نهر في العالم", True, "النيل بيتنافس على اللقب مع الأمازون"),
+    ("الماء بيغلي عند 50 درجة مئوية", False, "الماء بيغلي عند 100 درجة"),
+    ("الشمس بتطلع من الغرب", False, "بتطلع من الشرق وتغرب في الغرب"),
+    ("مصر فيها أهرامات أكتر من السودان", False, "السودان فيها أهرامات أكتر بكتير"),
+    ("القمر ليه ضوء من نفسه", False, "نور القمر انعكاس لضوء الشمس"),
+    ("المحيط الأطلسي أكبر من البحر المتوسط", True, "المتوسط جزء صغير مقارنة بيه"),
+    ("الأسد بيعيش في القطب الشمالي", False, "الدب القطبي هو اللي بيعيش هناك"),
+    ("الفيل بيبيض", False, "الفيل بيرضع زي الثدييات"),
+    ("الليمون فيه فيتامين سي", True, "ومعروف بيه"),
+    ("الأرض مسطحة", False, "الأرض كروية"),
+    ("الشهر الهجري أطول من الميلادي", False, "الهجري أقصر (29-30 يوم)"),
+    ("المريخ معروف بالكوكب الأحمر", True, "بسبب لونه الصدئ"),
+    ("الإسكندرية على البحر الأحمر", False, "على البحر المتوسط"),
+    ("الجمل بيقدر يعيش أيام من غير مية", True, "بيخزن في جسمه ويتحمل"),
+    ("البنك بيحفظ الفلوس", True, "من وظائفه الأساسية"),
+    ("الدوا بيتاخد من غير وصفة في كل الحالات", False, "فيه أدوية لازم وصفة"),
+    ("الرياضة بتقوي العضلات", True, "ومفيدة للقلب كمان"),
+    ("الثلج بيدوب عند 10 درجات", False, "بيدوب عند صفر مئوية"),
+    ("القرآن فيه 114 سورة", True, "ده العدد المعروف"),
+    ("الصلاة فيها 5 فروض في اليوم", True, "الفجر والظهر والعصر والمغرب والعشاء"),
+    ("الكمبيوتر بيفهم المشاعر زي الإنسان", False, "بيفهم أنماط، مش مشاعر"),
+    ("الشاي فيه كافيين", True, "أقل من القهوة لكن فيه"),
+    ("البطريق بيطير", False, "بيسبح، مش بيطير"),
+    ("المغرب وقت غروب الشمس", True, "سمي كده لأنها وقت الغروب"),
+    ("مصر فيها 30 محافظة", False, "27 محافظة"),
+    ("الجاذبية بتخلي الحاجات تقع لتحت", True, "ودي فكرتها"),
+    ("الخريطة بتبين الأماكن على سطح الأرض", True, "بمقياس معين"),
+    ("الحوت سمكة", False, "الحوت ثديي بيرضع"),
+    ("الورد محتاج ضوء عشان ينمو", True, "النبات بيتغذى بالضوء"),
+]
+
+# ---------------- ألغاز ----------------
+# (اللغز، الإجابة، اختيارات تانية)
+RIDDLES = [
+    ("حاجة لما بتحطها في ماية بتدوب، ولما تحطها في الشمس بتنشف؟", "الملح", ["السكر", "الرمل"]),
+    ("عنده سنين كتير وشعره أبيض، ومش عجوز؟", "البصل", ["الجبل", "القمر"]),
+    ("بيمشي من غير رجلين وبيتكلم من غير لسان؟", "الساعة", ["الريح", "القلم"]),
+    ("كل ما تاخد منه بيكبر، إيه هو؟", "الحفرة", ["الجبل", "البحر"]),
+    ("بيشرب بس مش بياكل، وبيتكلم بس مش بيسمع؟", "التليفون", ["التلفزيون", "الراديو"]),
+    ("بيبان في السما بالليل ومش دايمًا بيكمل؟", "القمر", ["الشمس", "النجم"]),
+    ("له أوراق ومش شجرة، وله كلام ومش إنسان؟", "الكتاب", ["الجريدة", "الخريطة"]),
+    ("بيغسل وشه في الماية وبيسيبها نضيفة؟", "القلم", ["الصابون", "الفرشة"]),
+    ("بيت فيه ناس كتير ومفيش باب؟", "الصف", ["الخيمة", "العش"]),
+    ("بنيته طول اليوم وبعدين بيتهد في لحظة؟", "الطريق", ["الجسر", "السور"]),
+    ("بيقطع الأرض ومش بيمشي عليها؟", "الطريق", ["السكة", "النهر"]),
+    ("بنت في السما وبتموت في الماية؟", "النجمة", ["الشمس", "السحابة"]),
+    ("عنده بيتين في نفس الوقت وبيحرسهم؟", "الجمل", ["النملة", "النحلة"]),
+    ("بيموت لو شرب ماية، وبيعيش لو مكنش بيشرب؟", "الملح", ["الحديد", "الخشب"]),
+    ("بيتغذى على الغير وبيزيد، ومش بيتشبع؟", "الحريق", ["النبات", "الطفل"]),
+    ("طويل زي النخلة وخفيف زي الريشة؟", "الدخان", ["القماش", "الورق"]),
+    ("بيحب يقعد على راسك بالليل ومش بيكبر؟", "الوسادة", ["الطاقية", "الشعر"]),
+    ("بيبان في المراية بس مش بتقدر تلمسه؟", "الخيال", ["الصوت", "الظل"]),
+    ("مكتوب ومش بيتقرا، وصوته مسموع ومش بيتكلم؟", "الخبر", ["الكتاب", "الحلم"]),
+    ("بيعدي على الكل، وبيرجع تاني بس مش بنفس الشكل؟", "الوقت", ["الريح", "النهار"]),
+]
+
+GAMES = {
+    "word": {"name": "خمن الكلمة", "emoji": "🧩"},
+    "tf": {"name": "صح أم غلط", "emoji": "✅"},
+    "riddle": {"name": "ألغاز", "emoji": "🕯️"},
+}
+
+LEVELS = [0, 30, 80, 150, 250, 400, 600, 900, 1300, 1800]
+
+
+def level_of(points):
+    lvl = 1
+    for i, need in enumerate(LEVELS):
+        if points >= need:
+            lvl = i + 1
+    return lvl
+
+
+def next_level_points(points):
+    for need in LEVELS:
+        if points < need:
+            return need
+    return LEVELS[-1]
+
+
+def make_round(game, used=None):
+    """بنتختار سؤال مش متكرر في الشات. بيرجع dict جاهز للعرض."""
+    used = set(used or [])
+    if game == "word":
+        pool = [i for i in range(len(WORDS)) if "w%d" % i not in used] or list(range(len(WORDS)))
+        idx = random.choice(pool)
+        answer = WORDS[idx][0]
+        choices = [answer]
+        others = [w for w, _ in WORDS if w != answer]
+        choices += random.sample(others, 3)
+        random.shuffle(choices)
+        return {
+            "kind": "word",
+            "key": "w%d" % idx,
+            "prompt": "🧩 خمن الكلمة من التلميح:\n«%s»" % WORDS[idx][1],
+            "answer": answer,
+            "choices": choices,
+        }
+    if game == "tf":
+        pool = [i for i in range(len(TRUE_FALSE)) if "t%d" % i not in used] or list(range(len(TRUE_FALSE)))
+        idx = random.choice(pool)
+        text, truth, why = TRUE_FALSE[idx]
+        return {
+            "kind": "tf",
+            "key": "t%d" % idx,
+            "prompt": "✅ صح أم غلط؟\n«%s»" % text,
+            "answer": "صح" if truth else "غلط",
+            "choices": ["صح", "غلط"],
+            "why": why,
+        }
+    pool = [i for i in range(len(RIDDLES)) if "r%d" % i not in used] or list(range(len(RIDDLES)))
+    idx = random.choice(pool)
+    riddle, answer, others = RIDDLES[idx]
+    choices = [answer] + list(others)
+    pool_ans = [a for _, a, _ in RIDDLES if a != answer and a not in choices]
+    random.shuffle(pool_ans)
+    while len(choices) < 4 and pool_ans:
+        choices.append(pool_ans.pop())
+    random.shuffle(choices)
+    return {
+        "kind": "riddle",
+        "key": "r%d" % idx,
+        "prompt": "🕯️ لغز:\n%s" % riddle,
+        "answer": answer,
+        "choices": choices,
+    }
+
+
+def is_correct(rnd, choice):
+    return (choice or "").strip() == (rnd.get("answer") or "").strip()
+
+
+def points_for(correct, first, seconds_left):
+    if not correct:
+        return 0
+    base = 10 if first else 6
+    return base + min(5, max(0, seconds_left // 5))
+
+
+def content_counts():
+    return {"words": len(WORDS), "true_false": len(TRUE_FALSE), "riddles": len(RIDDLES)}
 
 # ======================================================================
 # من الملف: tools_impl.py
@@ -2614,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "menus-3"
+BUILD = "games-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -2879,6 +3166,44 @@ def handle_callback(tg, assistant, cq):
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
             return
         admin = is_admin(assistant, chat_id, uid)
+        if data.startswith("gm|"):
+            parts = data.split("|")
+            what = parts[1] if len(parts) > 1 else "menu"
+            nm = (cq.get("from") or {}).get("first_name") or "لاعب"
+            if what == "menu":
+                tg.edit(chat_id, mid, "🎮 اختار لعبة:", keyboard=g_menu(chat_id))
+            elif what == "new" and len(parts) > 2:
+                g_open(tg, assistant, chat_id, parts[2], uid, nm)
+            elif what == "join":
+                st = g_alive(chat_id)
+                if st and st.get("phase") == "join":
+                    st["players"][str(uid)] = nm
+                    tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": "انضممت 🎮"})
+            elif what == "begin":
+                st = g_alive(chat_id)
+                if st and st.get("phase") == "join":
+                    g_begin(tg, chat_id)
+            elif what == "ans" and len(parts) > 2:
+                g_answer(tg, assistant, chat_id, uid, nm, parts[2])
+            elif what == "top":
+                g_top(tg, assistant, chat_id)
+            elif what == "cfg":
+                g_cfg_screen(tg, assistant, chat_id)
+            elif what == "tgl" and len(parts) > 2:
+                if not is_admin(assistant, chat_id, uid):
+                    tg.send(chat_id, "إعدادات الألعاب للمسؤول بس.")
+                    return
+                cfg = g_cfg(assistant, chat_id)
+                key = parts[2]
+                if key == "enabled":
+                    assistant.db.set_g_setting(chat_id, "enabled", 0 if cfg["enabled"] else 1)
+                elif key == "who":
+                    assistant.db.set_g_setting(chat_id, "who", "admin" if cfg["who"] == "all" else "all")
+                elif key == "answer_secs":
+                    nxt = {20: 30, 30: 45, 45: 20}.get(int(cfg["answer_secs"]), 30)
+                    assistant.db.set_g_setting(chat_id, "answer_secs", nxt)
+                g_cfg_screen(tg, assistant, chat_id)
+            return
         if data.startswith("mn|"):
             key = data.split("|", 1)[1]
             if key == "root":
@@ -3068,6 +3393,7 @@ COMMANDS = [
     ("reminders", "تذكيراتي الجاية"),
     ("reset", "امسح المحادثة الحالية"),
     ("del", "امسح رسالة بالرد عليها"),
+    ("games", "الألعاب والترتيب"),
     ("help", "المساعدة"),
 ]
 
@@ -3268,6 +3594,199 @@ def quran_send_text(tg, assistant, chat_id, mid, surah_no):
     tg.edit(chat_id, mid, "سورة %s — %d آية" % (name, count))
     for chunk in md_chunks(text, 3800):
         tg.send(chat_id, chunk)
+
+
+
+# ---------------------------------------------------------------- الألعاب
+GAME_ROUNDS = 5
+JOIN_SECS = 20
+GSTATE = {}
+GLOCK = threading.Lock()
+
+
+def g_cfg(assistant, chat_id):
+    return assistant.db.g_settings(chat_id)
+
+
+def g_alive(chat_id):
+    with GLOCK:
+        st = GSTATE.get(chat_id)
+        return st if st and st.get("phase") not in ("done", None) else None
+
+
+def g_stop(chat_id):
+    with GLOCK:
+        GSTATE.pop(chat_id, None)
+
+
+def g_menu(chat_id):
+    rows = [[{"text": "%s %s" % (v["emoji"], v["name"]), "callback_data": "gm|new|%s" % k}] for k, v in games.GAMES.items()]
+    rows.append([{"text": "🏆 الترتيب", "callback_data": "gm|top"}, {"text": "⚙️ إعدادات الألعاب", "callback_data": "gm|cfg"}])
+    return rows
+
+
+def g_rules(game):
+    if game == "word":
+        return "خمن الكلمة: هديك تلميح، واختار الكلمة الصح من 4. أسرع واحد صح بياخد نقط أكتر."
+    if game == "tf":
+        return "صح أم غلط: عبارة، وانت تقول صح ولا غلط. أسرع واحد صح بياخد نقط أكتر."
+    return "ألغاز: لغز و4 اختيارات. أسرع واحد صح بياخد النقطة."
+
+
+def g_open(tg, assistant, chat_id, game, user_id, name):
+    cfg = g_cfg(assistant, chat_id)
+    if not cfg["enabled"]:
+        tg.send(chat_id, "الألعاب مقفولة في الجروب ده 🚫")
+        return
+    if g_alive(chat_id):
+        tg.send(chat_id, "فيه لعبة شغالة أصلاً — خلصوها الأول 🎮")
+        return
+    if cfg["who"] == "admin" and not is_admin(assistant, chat_id, user_id):
+        tg.send(chat_id, "اللي يبدأ اللعبة هنا المسؤول بس.")
+        return
+    st = {"game": game, "players": {str(user_id): name}, "scores": {}, "round": 0, "used": [],
+          "phase": "join", "deadline": time.time() + JOIN_SECS, "msg": None, "chat": chat_id,
+          "answer_secs": int(cfg["answer_secs"])}
+    with GLOCK:
+        GSTATE[chat_id] = st
+    kb = [[{"text": "🙋 انضم", "callback_data": "gm|join"}, {"text": "▶️ ابدأ", "callback_data": "gm|begin"}]]
+    mid = tg.send_get_id(chat_id, md_to_html("🎮 %s\n%s\n\nعندك %d ثانية تنضم." % (games.GAMES[game]["name"], g_rules(game), JOIN_SECS)), html=True, keyboard=kb)
+    st["msg"] = mid
+    threading.Thread(target=g_watch_join, args=(tg, chat_id), daemon=True).start()
+
+
+def g_watch_join(tg, chat_id):
+    while True:
+        time.sleep(2)
+        st = g_alive(chat_id)
+        if not st or st.get("phase") != "join":
+            return
+        left = int(st["deadline"] - time.time())
+        if left <= 0:
+            if st["players"]:
+                g_begin(tg, chat_id)
+            else:
+                tg.edit(chat_id, st["msg"], "محدش انضم 😅 ابدأ من جديد لما تحب.")
+                g_stop(chat_id)
+            return
+
+
+def g_begin(tg, chat_id):
+    st = g_alive(chat_id)
+    if not st:
+        return
+    st["phase"] = "play"
+    g_next_round(tg, chat_id)
+
+
+def g_next_round(tg, chat_id):
+    st = g_alive(chat_id)
+    if not st:
+        return
+    st["round"] += 1
+    if st["round"] > GAME_ROUNDS:
+        g_finish(tg, chat_id)
+        return
+    rnd = games.make_round(st["game"], st["used"])
+    st["used"].append(rnd["key"])
+    st["rnd"] = rnd
+    st["closed"] = False
+    secs = int(st.get("answer_secs") or 30)
+    st["deadline"] = time.time() + secs
+    kb = [[{"text": c, "callback_data": "gm|ans|%d" % i}] for i, c in enumerate(rnd["choices"])]
+    txt = "جولة %d/%d — %s\n\n⏳ %d ثانية" % (st["round"], GAME_ROUNDS, rnd["prompt"], secs)
+    if st.get("msg"):
+        tg.edit(chat_id, st["msg"], md_to_html(txt), html=True, keyboard=kb)
+    else:
+        st["msg"] = tg.send_get_id(chat_id, md_to_html(txt), html=True, keyboard=kb)
+    threading.Thread(target=g_watch_round, args=(tg, chat_id, st["round"]), daemon=True).start()
+
+
+def g_watch_round(tg, chat_id, round_no):
+    while True:
+        time.sleep(2)
+        st = g_alive(chat_id)
+        if not st or st.get("round") != round_no:
+            return
+        if st.get("closed"):
+            return
+        left = int(st["deadline"] - time.time())
+        if left <= 0:
+            st["closed"] = True
+            rnd = st["rnd"]
+            extra = ("\n" + rnd.get("why", "")) if rnd.get("why") else ""
+            tg.edit(chat_id, st["msg"], md_to_html("⌛ خلص الوقت — الإجابة: %s%s" % (rnd["answer"], extra)), html=True)
+            time.sleep(3)
+            g_next_round(tg, chat_id)
+            return
+
+
+def g_answer(tg, assistant, chat_id, user_id, name, idx):
+    st = g_alive(chat_id)
+    if not st or st.get("phase") != "play" or st.get("closed"):
+        return
+    rnd = st["rnd"]
+    try:
+        choice = rnd["choices"][int(idx)]
+    except Exception:
+        return
+    if not games.is_correct(rnd, choice):
+        return
+    st["closed"] = True
+    left = max(0, int(st["deadline"] - time.time()))
+    pts = games.points_for(True, True, left)
+    st["scores"][str(user_id)] = st["scores"].get(str(user_id), 0) + pts
+    assistant.db.add_points(chat_id, user_id, name, pts, 1)
+    extra = ("\n" + rnd.get("why", "")) if rnd.get("why") else ""
+    tg.edit(chat_id, st["msg"], md_to_html("✅ %s جابها: %s\n+%d نقطة%s" % (name, rnd["answer"], pts, extra)), html=True)
+    time.sleep(3)
+    g_next_round(tg, chat_id)
+
+
+def g_finish(tg, assistant, chat_id):
+    st = g_alive(chat_id)
+    if not st:
+        return
+    st["phase"] = "done"
+    scores = st.get("scores") or {}
+    lines = ["🏁 خلصت اللعبة!"]
+    if scores:
+        ranked = sorted(scores.items(), key=lambda kv: -kv[1])[:5]
+        names = {str(k): v for k, v in st["players"].items()}
+        lines.append("🏆 الفايز: %s بـ %d نقطة" % (names.get(ranked[0][0], "?"), ranked[0][1]))
+        for uid, pts in ranked[1:]:
+            lines.append("• %s — %d" % (names.get(uid, "?"), pts))
+    else:
+        lines.append("محدش جاب نقطة الجولة دي 😅")
+    kb = [[{"text": "🔁 تاني", "callback_data": "gm|new|%s" % st["game"]}, {"text": "🎮 لعبة تانية", "callback_data": "gm|menu"}]]
+    tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+    g_stop(chat_id)
+
+
+def g_top(tg, assistant, chat_id):
+    rows = assistant.db.top_scores(chat_id, 7)
+    if not rows:
+        tg.send(chat_id, "مفيش نقاط لسه — العبو لعبة الأول 🎮")
+        return
+    lines = ["🏆 ترتيب الجروب:"]
+    for i, r in enumerate(rows, 1):
+        lvl = games.level_of(r["points"])
+        lines.append("%d) %s — %d نقطة (مستوى %d)" % (i, r["name"] or "لاعب", r["points"], lvl))
+    tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True)
+
+
+def g_cfg_screen(tg, assistant, chat_id):
+    cfg = g_cfg(assistant, chat_id)
+    txt = ("⚙️ إعدادات الألعاب\n"
+           "الحالة: %s\nمين يبدأ: %s\nوقت الإجابة: %d ثانية" % (
+               "مفتوحة" if cfg["enabled"] else "مقفولة",
+               "الكل" if cfg["who"] == "all" else "المسؤول بس",
+               cfg["answer_secs"]))
+    kb = [[{"text": "🔓 اقفل/افتح", "callback_data": "gm|tgl|enabled"}],
+          [{"text": "👤 مين يبدأ", "callback_data": "gm|tgl|who"}],
+          [{"text": "⏱️ وقت الإجابة", "callback_data": "gm|tgl|answer_secs"}],
+          [{"text": "↩️ رجوع", "callback_data": "gm|menu"}]]
+    tg.send_get_id(chat_id, md_to_html(txt), html=True, keyboard=kb)
 
 
 # ---------------------------------------------------------------- سياسة الأغاني
@@ -4170,6 +4689,9 @@ class Assistant:
             if not is_admin(self, chat_id, chat_id):
                 return "الأمر ده للمسؤول بس."
             self.tg.send_get_id(chat_id, "لوحة المسؤول:", keyboard=menu_admin())
+            return None
+        if cmd in ("/games", "/العاب", "/ألعاب"):
+            self.tg.send_get_id(chat_id, "🎮 اختار لعبة:", keyboard=g_menu(chat_id))
             return None
         if cmd == "/id":
             return "رقم حسابك: %d" % chat_id
