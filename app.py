@@ -259,8 +259,9 @@ class Mirror(threading.Thread):
 
 
 def _is_write(sql):
+    """الكتابة بس هي اللي بتتنسخ. الجداول بتتعمل على Turso في ensure_turso_schema."""
     head = (sql or "").lstrip()[:12].upper()
-    return head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER"))
+    return head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
 
 
 class MirroredConn:
@@ -2599,7 +2600,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "turso-2"
+BUILD = "turso-3"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
