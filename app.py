@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-3"
+BUILD = "games-4"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3443,8 +3443,9 @@ def setup_commands(tg):
         tg.call("setMyCommands", {"commands": cmds, "scope": {"type": scope}})
     admin_chat = getattr(tg, "admin_chat", 0) or 0
     if admin_chat:
-        tg.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
-                                  "scope": {"type": "chat", "chat_id": admin_chat}})
+        # نطاق الشات بيغطّي النطاق العام، فلازم القايمة الكاملة + أمر المسؤول، مش أمر المسؤول لوحده
+        full = [{"command": c, "description": d} for c, d in list(COMMANDS) + list(ADMIN_COMMANDS)]
+        tg.call("setMyCommands", {"commands": full, "scope": {"type": "chat", "chat_id": admin_chat}})
     tg.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
 
@@ -4809,9 +4810,15 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         fixed = True
                         before_p = _list("all_private_chats")
                         before_g = _list("all_group_chats")
+                    admin_chat = getattr(assistant.tg, "admin_chat", 0) or 0
+                    owner = []
+                    if admin_chat:
+                        r2 = assistant.tg.call("getMyCommands", {"scope": {"type": "chat", "chat_id": admin_chat}}) or {}
+                        owner = [c.get("command") for c in (r2.get("result") or [])]
                     out = {"ok": True, "build": BUILD, "repaired": fixed,
-                           "private": before_p, "group": before_g,
+                           "private": before_p, "group": before_g, "owner_chat": owner,
                            "has_games": "games" in before_p and "games" in before_g,
+                           "owner_has_games": "games" in owner,
                            "count": len(before_p)}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
