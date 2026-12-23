@@ -2109,7 +2109,7 @@ GROQ_FALLBACKS = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b
 OPENROUTER_FALLBACKS = ["meta-llama/llama-3.3-70b-instruct:free", "google/gemini-2.0-flash-exp:free"]
 
 _COOLDOWN = {}
-COOLDOWN_SECONDS = 180
+COOLDOWN_SECONDS = 900  # مزود فشل = ١٥ دقيقة بره الترتيب (الحجب على الـIP مش على الشات)
 
 
 def _healthy(key):
@@ -3437,7 +3437,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "safety-2"
+BUILD = "speed-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3614,9 +3614,27 @@ def _touch_conv(assistant, chat_id, text):
         traceback.print_exc()
 
 
+GREETINGS = {"اهلا", "أهلا", "هاي", "هلا", "سلام", "السلام عليكم", "صباح الخير", "مساء الخير", "ازيك", "إزيك", "عامل ايه", "اخبارك", "ايه اخبارك", "hello", "hi"}
+
+
+def greeting_answer(text):
+    """تحية لوحدها = رد فوري من غير موديل. أسرع حاجة ممكنة."""
+    n = _norm(text)
+    if n in {_norm(g) for g in GREETINGS}:
+        return "أهلاً 🫡 أنا معاك — اسألني أي حاجة أو قولي عايز إيه."
+    return None
+
+
 def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=None):
     """الرد بيتبني في رسالة واحدة وهي بتتعدّل. بترجع نص الرد."""
     mem = assistant.mem_for(chat_id)
+    g = greeting_answer(text)
+    if g and not requeue:
+        assistant.db.add_message(mem, "user", text)
+        assistant.db.add_message(mem, "assistant", g)
+        LiveMessage(tg, chat_id, mid).finish(g, None)
+        print("FASTPATH kind=greeting", flush=True)
+        return g
     if not requeue and time_question(text):
         answer = clock_answer()
         assistant.db.add_message(mem, "user", text)
