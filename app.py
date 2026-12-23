@@ -360,7 +360,7 @@ class Store:
 
     def restore_from_turso(self):
         """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
-        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue"]
+        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings"]
         for table in tables:
             try:
                 local = self.db._conn.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-1"
+BUILD = "games-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
