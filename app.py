@@ -3270,7 +3270,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "typing-2"
+BUILD = "typing-3"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3454,6 +3454,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
         print("FASTPATH kind=clock", flush=True)
         live = LiveMessage(tg, chat_id, mid)
         live.finish(answer, answer_keyboard())
+        if typing is not None:
+            typing.set()
         return answer
     if not requeue:
         assistant.db.add_message(mem, "user", text)
@@ -3477,13 +3479,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
         try:
             hint = "long" if len(text or "") > 220 else ""
             for piece in assistant.model.stream(system, messages, hint=hint):
-                gap = time.time() - last_at
-                if typing is not None:
-                    if not typing.is_set():
-                        typing.set()   # أول نص وصل: المؤشر يقف
-                    elif gap > 3.5:
-                        typing.clear()  # سكتة طويلة: المؤشر يرجع
-                        threading.Thread(target=keep_typing, args=(tg, chat_id, typing), daemon=True).start()
+                # المؤشر بيفضل شغال لحد ما الرد يخلص خالص — مش بيقف عند أول حرف
                 parts.append(piece)
                 live.set("".join(parts))
                 last_at = time.time()
