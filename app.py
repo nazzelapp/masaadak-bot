@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-4"
+BUILD = "games-5"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -5270,8 +5270,9 @@ def main():
             mem = chat_id if not is_group else -abs(int(user_id))
             if assistant.owner_id and not getattr(assistant, "_admin_cmds_done", False):
                 try:
+                    # نطاق الشات بيغطي النطاق العام: القايمة الكاملة + أمر المسؤول، مش أمر المسؤول لوحده
                     tg.call("setMyCommands", {
-                        "commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
+                        "commands": [{"command": c, "description": d} for c, d in list(COMMANDS) + list(ADMIN_COMMANDS)],
                         "scope": {"type": "chat", "chat_id": assistant.owner_id},
                     })
                     assistant._admin_cmds_done = True
