@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-12"
+BUILD = "games-13"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3842,40 +3842,124 @@ def g_end(tg, assistant, chat_id, user_id, name):
 
 
 
-# ---------------------------------------------------------------- كلمة واحدة = ميزة
+# ---------------------------------------------------------------- فهم الكلام: تطبيع + تشابه + موديل
 _AR_DROP = _re.compile("[\u064B-\u0652\u0670\u06D6-\u06ED\u0640]")
+_EMOJI = _re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u2B00-\u2BFF]")
+_REPEAT = _re.compile(r"(.)\1{2,}")
+_AR_DIGITS = {ord(c): ord(str(i)) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
 
-
-def _norm(t):
-    t = _AR_DROP.sub("", t or "")
-    t = t.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").replace("ى", "ي")
-    t = _re.sub(r"[.,!?؟،؛:؛\"'«»…\-]", " ", t)  # ترانسكريبت الصوت بيحط نقط وعلامات
-    t = _re.sub(r"^(يا|لو سمحت|من فضلك)\s+", "", " ".join(t.split()).strip().lower())
-    return " ".join(t.split())
-
-
-QURAN_WORDS = {"قران", "القران", "قرءان", "مصحف", "المصحف"}
+VERB_WORDS = {"هات", "هاتلي", "هاتلى", "عايز", "عاوز", "اريد", "نزل", "نزله", "نزللي", "شغل",
+              "سمعني", "اسمع", "ابعت", "افتح", "وريني", "اعرض", "ممكن", "لو", "من", "فضلك", "بقى",
+              "يا", "بليز", "please", "كده", "هو", "انا"}
+QURAN_WORDS = {"قران", "القران", "قرءان", "مصحف", "المصحف", "سوره", "السوره", "سور"}
 FEATURE_WORDS = {
     "تنزيل": "dl", "تحميل": "dl", "نزل": "dl", "انزل": "dl", "التنزيل": "dl", "التحميل": "dl",
-    "العاب": "games", "لعبه": "games", "لعبة": "games", "اللعبه": "games", "الالعاب": "games",
-    "ذاكرتي": "mem", "الذاكره": "mem", "ذاكره": "mem", "الذاكرتي": "mem",
-    "اعدادات": "set", "الاعدادات": "set", "ضبط": "set",
+    "العاب": "games", "لعبه": "games", "اللعبه": "games", "الالعاب": "games", "لعب": "games",
+    "ذاكرتي": "mem", "الذاكره": "mem", "ذاكره": "mem", "فاكر": "mem",
+    "اعدادات": "set", "الاعدادات": "set", "ضبط": "set", "اعداد": "set",
     "مساعده": "help", "help": "help", "المساعده": "help",
     "القائمه": "menu", "قائمه": "menu", "منيو": "menu", "menu": "menu",
 }
 
 
+def _norm(t):
+    """تطبيع عربي: همزات، ة/ه، ى/ي، تشكيل وتطويل، أرقام عربية، إيموجي وترقيم، وحروف مكررة."""
+    t = _AR_DROP.sub("", t or "")
+    t = (t.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ٱ", "ا")
+          .replace("ؤ", "و").replace("ئ", "ي").replace("ة", "ه").replace("ى", "ي"))
+    t = t.translate(_AR_DIGITS)
+    t = _EMOJI.sub(" ", t)
+    t = _re.sub(r"[؟،؛٪\u06D4\.\,\!\?\:\;\"'«»…\-]", " ", t)
+    t = _re.sub(r"[^\w\s\u0600-\u06FF]", " ", t)
+    t = _REPEAT.sub(r"\1", t)
+    return " ".join(t.split()).strip().lower()
+
+
+def _strip_verbs(parts):
+    out = list(parts)
+    while out and out[0] in VERB_WORDS:
+        out = out[1:]
+    return out
+
+
+def _fuzzy(word, table, cutoff=0.82):
+    import difflib
+    best, score = None, 0.0
+    for k, v in table.items():
+        r = difflib.SequenceMatcher(None, word, k).ratio()
+        if r > score:
+            best, score = v, r
+    return best if (score >= cutoff and len(word) >= 3) else None
+
+
 def bare_intent(text):
-    """كلمة واحدة البوت فاهمها تفتح ميزتها بدل ما تروح للموديل وتترد بـ«غير معروف»."""
+    """كلمة واحدة أو جملة قصيرة البوت فاهمها تفتح ميزتها بدل ما تروح للموديل وتترد بـ«غير معروف»."""
     n = _norm(text)
     if not n:
         return None
     parts = n.split()
-    if parts[0] in QURAN_WORDS:
+    if parts and parts[0] in QURAN_WORDS:
         return ("quran", " ".join(parts[1:]).strip() or None)
-    if len(parts) == 1 and n in FEATURE_WORDS:
-        return (FEATURE_WORDS[n], None)
+    core = _strip_verbs(parts)
+    for i, w in enumerate(core[:3]):
+        if w in QURAN_WORDS:
+            return ("quran", " ".join(core[i + 1:]).strip() or None)
+    if "القران" in core and len(core) <= 3:
+        rest = [w for w in core if w not in QURAN_WORDS]
+        return ("quran", " ".join(rest).strip() or None)
+    if len(core) == 1:
+        w = core[0]
+        if w in FEATURE_WORDS:
+            return (FEATURE_WORDS[w], None)
+        got = _fuzzy(w, FEATURE_WORDS)
+        if got:
+            return (got, None)
+    if core and len(core) <= 4:
+        cand = " ".join(core)
+        if media.quran_matches(cand):
+            return ("quran", cand)
     return None
+
+
+def model_intent(assistant, text):
+    """طبقة أخيرة: الموديل يصنّف الرسالة في نية من نياتنا. الكود بيتحقق من اللي بيرجع."""
+    system = ('صنّف رسالة المستخدم في واحدة من: quran, download, games, memory, settings, help, menu, chat, unclear. '
+              'لو quran وفيه اسم سورة اكتبه في surah. رد بـ JSON بس: {"intent":"...","surah":"..."}. '
+              'متألفش أسماء سور ولا روابط. لو مش متأكد رد unclear.')
+    try:
+        out = assistant.model.reply(system, [{"role": "user", "content": text}], hint="classify")
+    except Exception as e:
+        print("INTENT-MODEL-FAIL %s" % str(e)[:120], flush=True)
+        return None
+    import json as _json
+    try:
+        data = _json.loads((out or "").strip().split("```")[0].strip() or "{}")
+    except Exception:
+        m = _re.search(r"\{.*\}", out or "")
+        data = _json.loads(m.group(0)) if m else {}
+    intent = (data.get("intent") or "").strip().lower()
+    if intent not in ("quran", "download", "games", "memory", "settings", "help", "menu", "chat", "unclear"):
+        return None
+    arg = (data.get("surah") or "").strip()
+    if intent == "quran" and arg:
+        cands = media.quran_matches(arg)  # الكود بيتحقق: لازم سورة حقيقية
+        if not cands:
+            arg = ""
+        elif len(cands) == 1:
+            arg = cands[0][1]
+    print("INTENT-MODEL text=%r intent=%s arg=%r" % (text[:60], intent, arg), flush=True)
+    return (intent, arg or None)
+
+
+def looks_like_request(text):
+    """نستدعي الموديل بس على رسالة قصيرة فيها فعل طلب أو كلمة قرآن/سورة — مش على أي كلام."""
+    import difflib
+    n = _norm(text)
+    if not n or len(n.split()) > 8:
+        return False
+    if any(w in VERB_WORDS for w in n.split()):
+        return True
+    return any(difflib.SequenceMatcher(None, w, q).ratio() >= 0.8 for w in n.split() for q in ("قران", "سوره"))
 
 
 def quran_screen(tg, chat_id):
@@ -5277,6 +5361,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             print("TIMING chat=%s command total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
             return
         bi = bare_intent(text)
+        if not bi and looks_like_request(text):
+            bi = model_intent(assistant, text)
         if bi:
             kind, arg = bi
             if kind == "quran":
