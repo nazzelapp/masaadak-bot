@@ -587,6 +587,20 @@ class Store:
             self.db.execute("UPDATE chats SET muted_updates=? WHERE chat_id=?", (1 if muted else 0, chat_id))
             self.db.commit()
 
+    def stats(self):
+        """أرقام حقيقية من القاعدة للوحة المسؤول."""
+        out = {}
+        with self.lock:
+            for table in ("messages", "facts", "reminders", "chats", "queue", "web_convs"):
+                try:
+                    out[table] = self.db.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
+                except Exception:
+                    out[table] = -1
+        out["turso"] = bool(getattr(self, "turso", None))
+        out["turso_sent"] = getattr(getattr(self, "mirror", None), "sent", 0)
+        out["turso_failed"] = getattr(getattr(self, "mirror", None), "failed", 0)
+        return out
+
     def get_setting(self, key, default=None):
         with self.lock:
             row = self.db.execute(
@@ -2600,7 +2614,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "turso-3"
+BUILD = "menus-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -2864,6 +2878,82 @@ def handle_callback(tg, assistant, cq):
             assistant.db.set_muted(chat_id, 1)
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
             return
+        admin = is_admin(assistant, chat_id, uid)
+        if data.startswith("mn|"):
+            key = data.split("|", 1)[1]
+            if key == "root":
+                tg.edit(chat_id, mid, "القائمة:", keyboard=menu_root(admin))
+            elif key == "chat":
+                tg.edit(chat_id, mid, "المحادثة:", keyboard=menu_chat())
+            elif key == "dl":
+                tg.edit(chat_id, mid, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
+            elif key == "dl_link":
+                tg.call("sendMessage", {"chat_id": chat_id, "text": "ابعت اللينك في رسالة، وأنا هجيب الجودات.",
+                                        "reply_markup": {"force_reply": True, "input_field_placeholder": "اللينك"}})
+            elif key == "dl_name":
+                tg.call("sendMessage", {"chat_id": chat_id, "text": "اكتب اسم الحاجة اللي بتدوّر عليها.",
+                                        "reply_markup": {"force_reply": True, "input_field_placeholder": "الاسم"}})
+            elif key == "quran":
+                tg.call("sendMessage", {"chat_id": chat_id, "text": "اكتب: هات سورة يس — أو رقم السورة.",
+                                        "reply_markup": {"force_reply": True, "input_field_placeholder": "سورة يس"}})
+            elif key == "mem":
+                tg.edit(chat_id, mid, assistant.command(chat_id, "/memory") or "لسه فاضي.", keyboard=menu_root(admin))
+            elif key == "set":
+                tg.edit(chat_id, mid, "الإعدادات:", keyboard=[[{"text": "🔕 بلاش رسايل التحديثات", "callback_data": "upd|off"}],
+                                                              [{"text": "↩️ رجوع", "callback_data": "mn|root"}]])
+            elif key == "new":
+                n = assistant.new_conv(chat_id)
+                tg.edit(chat_id, mid, "محادثة جديدة (%d) 🪄" % n, keyboard=menu_root(admin))
+            elif key == "chats":
+                rows = assistant.conv_rows(chat_id)
+                cur = assistant.conv_n(chat_id)
+                lines = ["محادثاتك:"] + ["%s %d) %s (%d)" % ("▸" if r["n"] == cur else "•", r["n"], r["title"] or "بدون عنوان", r["count"]) for r in rows]
+                kb = [[{"text": "%d" % r["n"], "callback_data": "sw|%d" % r["n"]} for r in rows[:5]],
+                      [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
+                txt = chr(10).join(lines) or "مفيش محادثات."
+                tg.edit(chat_id, mid, md_to_html(txt), html=True, keyboard=kb)
+            elif key == "reset":
+                tg.edit(chat_id, mid, "متأكد تمسح المحادثة الحالية؟", keyboard=[[{"text": "✅ أيوه", "callback_data": "mn|reset_yes"}],
+                                                                           [{"text": "↩️ لأ", "callback_data": "mn|root"}]])
+            elif key == "reset_yes":
+                assistant.db.clear_history(assistant.mem_for(chat_id))
+                tg.edit(chat_id, mid, "مسحت المحادثة الحالية. الذاكرة زي ما هي 🧹", keyboard=menu_root(admin))
+            elif key == "admin":
+                if not admin:
+                    tg.edit(chat_id, mid, "الأمر ده للمسؤول بس.")
+                    return
+                tg.edit(chat_id, mid, "لوحة المسؤول:", keyboard=menu_admin())
+            return
+        if data.startswith("adm|"):
+            if not admin:
+                tg.edit(chat_id, mid, "الأمر ده للمسؤول بس.")
+                return
+            what = data.split("|", 1)[1]
+            if what == "stats":
+                st = assistant.db.stats()
+                txt = ("📊 أرقام حقيقية:" + chr(10) +
+                       "رسايل: %d" % st["messages"] + chr(10) +
+                       "حقائق: %d" % st["facts"] + chr(10) +
+                       "تذكيرات: %d" % st["reminders"] + chr(10) +
+                       "شاتات: %d" % st["chats"] + chr(10) +
+                       "طابور: %d" % st["queue"] + chr(10) +
+                       "Turso: %s (اتبعت %d، فشل %d)") % (
+                    st["messages"], st["facts"], st["reminders"], st["chats"], st["queue"],
+                    "شغال" if st["turso"] else "مقفول", st["turso_sent"], st["turso_failed"])
+                tg.edit(chat_id, mid, txt, keyboard=menu_admin())
+            elif what == "announce":
+                n = announce_update(assistant.db, tg, assistant)
+                tg.edit(chat_id, mid, "اتبعتت لـ %d شات 📣" % n, keyboard=menu_admin())
+            elif what == "sync":
+                st = assistant.db.stats()
+                tg.edit(chat_id, mid, "المزامنة: اتبعت %d، فشل %d، Turso %s" % (st["turso_sent"], st["turso_failed"], "شغال" if st["turso"] else "مقفول"), keyboard=menu_admin())
+            elif what == "wipe":
+                tg.edit(chat_id, mid, "ده هيمسح محادثتك إنت بس. متأكد؟", keyboard=[[{"text": "🗑️ أيوه امسح", "callback_data": "adm|wipe_yes"}],
+                                                                          [{"text": "↩️ لأ", "callback_data": "mn|admin"}]])
+            elif what == "wipe_yes":
+                assistant.db.clear_history(assistant.mem_for(chat_id))
+                tg.edit(chat_id, mid, "تمسحت 🗑️", keyboard=menu_admin())
+            return
         if data.startswith("qsl|"):
             n = int(data.split("|")[1])
             tg.edit(chat_id, mid, "سورة %s — اختار القارئ:" % media.QURAN_SURAHS[n - 1], keyboard=surah_buttons(n))
@@ -2964,6 +3054,70 @@ def announce_update(db, tg, assistant):
 
 
 
+
+
+
+# ---------------------------------------------------------------- القوائم
+COMMANDS = [
+    ("menu", "القائمة الرئيسية"),
+    ("new", "محادثة جديدة"),
+    ("chats", "كل محادثاتي"),
+    ("download", "أدوات التنزيل: لينك أو اسم"),
+    ("quran", "سورة بالاسم أو الرقم"),
+    ("memory", "اللي فاكره عني"),
+    ("reminders", "تذكيراتي الجاية"),
+    ("reset", "امسح المحادثة الحالية"),
+    ("del", "امسح رسالة بالرد عليها"),
+    ("help", "المساعدة"),
+]
+
+ADMIN_COMMANDS = [("admin", "لوحة المسؤول")]
+
+
+def menu_root(is_admin=False):
+    rows = [
+        [{"text": "💬 المحادثة", "callback_data": "mn|chat"}, {"text": "⬇️ التنزيل", "callback_data": "mn|dl"}],
+        [{"text": "📖 القرآن", "callback_data": "mn|quran"}, {"text": "🧠 ذاكرتي", "callback_data": "mn|mem"}],
+        [{"text": "⚙️ الإعدادات", "callback_data": "mn|set"}],
+    ]
+    if is_admin:
+        rows.append([{"text": "🛡️ الإدارة", "callback_data": "mn|admin"}])
+    return rows
+
+
+def menu_chat():
+    return [[{"text": "🆕 محادثة جديدة", "callback_data": "mn|new"}, {"text": "📜 محادثاتي", "callback_data": "mn|chats"}],
+            [{"text": "🧹 امسح المحادثة", "callback_data": "mn|reset"}],
+            [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
+
+
+def menu_dl():
+    return [[{"text": "🔗 عندي لينك", "callback_data": "mn|dl_link"}, {"text": "🔤 بدوّر بالاسم", "callback_data": "mn|dl_name"}],
+            [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
+
+
+def menu_admin():
+    return [[{"text": "📊 إحصائيات", "callback_data": "adm|stats"}, {"text": "🔔 رسالة تحديث", "callback_data": "adm|announce"}],
+            [{"text": "🔄 مزامنة البيانات", "callback_data": "adm|sync"}, {"text": "🗑️ امسح محادثتي", "callback_data": "adm|wipe"}],
+            [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
+
+
+def is_admin(assistant, chat_id, from_id):
+    """الأدمن من الإعدادات، والتحقق بيحصل على السيرفر في كل كولباك."""
+    admin_id = getattr(assistant, "admin_id", None)
+    if not admin_id:
+        return False
+    return int(from_id or 0) == int(admin_id)
+
+
+def setup_commands(tg):
+    """قايمة الأوامر اللي بتظهر في تليجرام، بالعربي، من مكان واحد."""
+    cmds = [{"command": c, "description": d} for c, d in COMMANDS]
+    for scope in ("all_private_chats", "all_group_chats"):
+        tg.call("setMyCommands", {"commands": cmds, "scope": {"type": scope}})
+    tg.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
+                              "scope": {"type": "chat", "chat_id": getattr(tg, "admin_chat", 0) or 0}})
+    tg.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
 
 # ---------------------------------------------------------------- رسالة التقدم
@@ -3777,6 +3931,7 @@ class Assistant:
             saved = self.db.get_setting("owner_id")
             if saved:
                 self.owner_id = int(saved)
+        self.admin_id = int(env["ADMIN_ID"]) if env.get("ADMIN_ID") else self.owner_id
 
     def hist(self, mem, limit=8):
         """تاريخ المحادثة كما يراه الموديل: ملاحظات التشغيل بتتحول لكلام مستخدم."""
@@ -4005,6 +4160,15 @@ class Assistant:
                 "/del — بالرد على رسالة يمسحها\n"
                 "/id — رقم حسابك"
             )
+        if cmd in ("/menu", "/start"):
+            admin = is_admin(self, chat_id, chat_id)
+            self.tg.send_get_id(chat_id, "القائمة — اختار:", keyboard=menu_root(admin))
+            return None
+        if cmd == "/admin":
+            if not is_admin(self, chat_id, chat_id):
+                return "الأمر ده للمسؤول بس."
+            self.tg.send_get_id(chat_id, "لوحة المسؤول:", keyboard=menu_admin())
+            return None
         if cmd == "/id":
             return "رقم حسابك: %d" % chat_id
         if cmd == "/memory":
@@ -4462,6 +4626,11 @@ def main():
         print("التوكن مش شغال: %s" % me.get("description"))
         sys.exit(1)
     print("شغال باسم @%s — سيب الشاشة مفتوحة. للإيقاف: Ctrl+C" % me["result"].get("username"))
+    try:
+        tg.admin_chat = assistant.admin_id or 0
+        setup_commands(tg)
+    except Exception:
+        traceback.print_exc()
 
     threading.Thread(target=reminder_loop, args=(assistant, db, tg), daemon=True).start()
     start_health_server(db, me, assistant.handle, assistant)
