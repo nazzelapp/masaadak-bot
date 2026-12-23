@@ -3475,7 +3475,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "reply-1"
+BUILD = "ladder-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5887,6 +5887,8 @@ class Assistant:
             env.get("STRONG_MODEL", "gemini-3.5-flash"),
             env.get("GROQ_API_KEY", ""),
             env.get("GROQ_MODEL", ""),
+            env.get("OPENROUTER_API_KEY", ""),
+            env.get("OPENROUTER_MODEL", ""),
         )
         self.last_image = {}
         self.last_dl = {}
