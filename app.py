@@ -3243,7 +3243,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "learn-1"
+BUILD = "learn-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3899,6 +3899,7 @@ def menu_root(is_admin=False):
 
 def menu_chat():
     return [[{"text": "🆕 محادثة جديدة", "callback_data": "mn|new"}, {"text": "📜 محادثاتي", "callback_data": "mn|chats"}],
+            [{"text": "🔄 تاني على آخر رد", "callback_data": "rg"}],
             [{"text": "🧹 امسح المحادثة", "callback_data": "mn|reset"}],
             [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
 
@@ -4734,8 +4735,8 @@ def knowledge_block(assistant):
 
 
 def feedback_keyboard():
-    return [[{"text": "👍", "callback_data": "fb|up"}, {"text": "👎", "callback_data": "fb|dn"}],
-            [{"text": "🔄 تاني", "callback_data": "rg"}, {"text": "✏️ عدّل", "callback_data": "ed"}]]
+    """تحت الرد: تقييم بس. الهاندلرز القديمة (rg/ed) لسه شغالة لو حد داس على رسالة قديمة."""
+    return [[{"text": "👍", "callback_data": "fb|up"}, {"text": "👎", "callback_data": "fb|dn"}]]
 
 
 def last_answer(assistant, chat_id):
