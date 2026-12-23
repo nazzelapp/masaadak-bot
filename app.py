@@ -2217,10 +2217,13 @@ def _split(url):
     return host, "/" + path
 
 
+UA_HEADER = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
 def _post(url, payload, headers, timeout=60):
     host, path = _split(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    hdrs = {"Content-Type": "application/json", "User-Agent": "masaadak/1.0"}
+    hdrs = {"Content-Type": "application/json", "User-Agent": UA_HEADER}
     hdrs.update(headers)
     try:
         _, body, _ = net.post(host, path, data, hdrs, timeout=timeout)
@@ -2234,7 +2237,7 @@ def _post(url, payload, headers, timeout=60):
 def _get(url, timeout=30):
     host, path = _split(url)
     try:
-        _, body, _ = net.get(host, path, {"User-Agent": "masaadak/1.0"}, timeout=timeout)
+        _, body, _ = net.get(host, path, {"User-Agent": UA_HEADER}, timeout=timeout)
         return json.loads(body.decode("utf-8"))
     except net.HttpError as e:
         raise ModelError("HTTP %s: %s" % (e.status, e.body[:300]), status=e.status, friendly=friendly_for(e.status))
@@ -2320,7 +2323,12 @@ class Model:
             "max_tokens": 400,
             "stream": True,
         }
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key, "User-Agent": UA_HEADER,
+                   "Accept": "application/json, text/event-stream", "Accept-Language": "en-US,en;q=0.9",
+                   "Accept-Encoding": "identity"}
+        if "groq.com" in url:
+            headers["Origin"] = "https://api.groq.com"
+            headers["Referer"] = "https://groq.com/"
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
@@ -3467,7 +3475,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ladder-1"
+BUILD = "ua-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
