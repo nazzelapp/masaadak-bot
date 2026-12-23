@@ -2318,8 +2318,7 @@ class Model:
         """ترتيب المحاولات: السريع للرسائل القصيرة، والأقوى أول للرسائل الطويلة/الصعبة."""
         out = []
         fast_g = self.model_name or "gemini-3.5-flash-lite"
-        if hint == "short" and self.groq_key:
-            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))  # الرسايل القصيرة: الأسرع الأول
+        # ملاحظة: Groq بيرفض من IP السيرفر (Cloudflare 1010)، فمش بنقدمه — بيفضل احتياطي في السلم بس
         if hint == "long" and self.strong_name:
             out.append(("gemini", self.strong_name))
         out.append(("gemini", fast_g))
@@ -3278,7 +3277,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "fast-3"
+BUILD = "fast-4"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -6044,7 +6043,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         q = qs.get("q", ["قول تمام في كلمة واحدة"])[0]
                         prov = qs.get("p", ["gemini"])[0]
                         m = assistant.model
-                        cands = m._candidates("short" if prov == "groq" else "long")
+                        cands = m._candidates("")
                         pick = None
                         for pr, mo in cands:
                             if pr == prov:
@@ -6056,7 +6055,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                             t0 = time.time()
                             first = None
                             total = ""
-                            for piece in m.stream("أجب بإيجاز.", [{"role": "user", "content": q}], hint="short" if prov == "groq" else "long"):
+                            for piece in m.stream("أجب بإيجاز.", [{"role": "user", "content": q}], hint=""):
                                 if first is None:
                                     first = int((time.time() - t0) * 1000)
                                 total += piece
