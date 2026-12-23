@@ -714,6 +714,10 @@ def _env():
     return e
 
 
+# يوتيوب بيرفض الـIP بسرعة لو كل الطلبات جاية من نفس العميل، فبنجرب عملاء مختلفين.
+YT_CLIENTS = ("web_safari,android_vr", "tv_simply,mweb", "ios,web")
+
+
 def _run(args, timeout=DL_TIMEOUT):
     cmd = [_ytdlp(), "--no-warnings", "--no-playlist", "--no-progress"] + args
     t0 = time.time()
@@ -724,16 +728,32 @@ def _run(args, timeout=DL_TIMEOUT):
     return p.returncode, p.stdout, p.stderr, int((time.time() - t0) * 1000)
 
 
+def _is_throttle(err):
+    e = (err or "").lower()
+    return "429" in e or "too many requests" in e or "sign in to confirm" in e or "not a bot" in e
+
+
 def _friendly_error(err, url=""):
     """رسايل الفشل الواضحة زي تطبيق نزّل."""
     e = (err or "").lower()
+    if "429" in e or "too many requests" in e or "sign in to confirm" in e or "not a bot" in e:
+        if "429" in e or "too many requests" in e:
+            return ("يوتيوب رفض الطلب (Too Many Requests) من سيرفر Render — ده حاجز على عنوان السيرفر "
+                    "مش على اللينك. جرّبت تلات طرق مختلفة وكلها اترفضت. استنى دقيقة وجرّب تاني.")
+        return ("يوتيوب طلب تأكيد إن السيرفر مش بوت، وسيرفر Render عنوانه مركز بيانات فبيرفضه. "
+                "ده قيد من يوتيوب نفسه — مش عيب في اللينك. فيسبوك وتيك توك وإنستجرام شغالين عادي.")
     if "drm" in e or "protected" in e:
         return "الفيديو ده محمي بـ DRM، مش ممكن يتنزّل بأي أداة."
     if "login" in e or "private" in e or "cookies" in e:
         return "المحتوى ده محتاج تسجيل دخول أو حساب خاص، فمش ممكن أوصله."
-    if "sign in to confirm" in e or "not a bot" in e or "bot" in e and "youtube" in e:
-        return ("يوتيوب رافض السيرفر بتاعي لأنه IP مركز بيانات (Render). ده قيد من عندهم "
-                "ومش عيب في اللينك — أي لينك يوتيوب هيرفض من السيرفر ده.")
+    if "429" in e or "too many requests" in e:
+        return ("يوتيوب رفض الطلب (Too Many Requests) من سيرفر Render — ده حاجز على عنوان السيرفر "
+                "مش على اللينك. جرّبت تلات طرق مختلفة وكلها اترفضت. استنى دقيقة وجرّب تاني، "
+                "أو ابعتلي اللينك وأنا أحاول تاني بعد شوية.")
+    if "sign in to confirm" in e or "not a bot" in e or ("bot" in e and "youtube" in e):
+        return ("يوتيوب طلب تأكيد إن السيرفر مش بوت، وسيرفر Render عنوانه مركز بيانات فبيرفضه. "
+                "ده قيد من يوتيوب نفسه — مش عيب في اللينك. أي لينك يوتيوب هيترفض من السيرفر ده، "
+                "لكن فيسبوك وتيك توك وإنستجرام شغالين عادي.")
     if "unsupported url" in e or "no suitable" in e:
         return "اللينك ده مش من موقع مدعوم، أو مش فيه فيديو أقدر أنزّله."
     if "unable to extract" in e or "failed to extract" in e:
@@ -800,11 +820,26 @@ def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB):
         args = base + ["-x", "--audio-format", "mp3", "--audio-quality", "5"]
     else:
         args = base + ["-f", _fmt(quality), "--merge-output-format", "mp4"]
-    args += ["--max-filesize", "%dM" % max_mb, url]
-    code, out, err, ms = _run(args)
-    files = [os.path.join(outdir, f) for f in os.listdir(outdir) if f.startswith("dl-")]
+    args += ["--max-filesize", "%dM" % max_mb]
+    code, out, err, ms = 1, "", "", 0
+    t0 = time.time()
+    used = ""
+    for attempt, client in enumerate(YT_CLIENTS):
+        extra = ["--extractor-args", "youtube:player_client=" + client] if "youtu" in url else []
+        code, out, err, ms = _run(args + extra + [url])
+        files = [os.path.join(outdir, f) for f in os.listdir(outdir) if f.startswith("dl-")]
+        if code == 0 and files:
+            used = client if extra else ""
+            break
+        if _is_throttle(err) and attempt + 1 < len(YT_CLIENTS):
+            print("YT-THROTTLE client=%s attempt=%d" % (client, attempt + 1), flush=True)
+            time.sleep(2 + attempt * 2)
+            continue
+        if not _is_throttle(err):
+            break
+    total_ms = int((time.time() - t0) * 1000)
     if code != 0 or not files:
-        return {"ok": False, "error": _friendly_error(err) or "التنزيل فشل. جرّب تاني.", "ms": ms}
+        return {"ok": False, "error": _friendly_error(err) or "التنزيل فشل. جرّب تاني.", "ms": total_ms, "client": used}
     path = max(files, key=os.path.getsize)
     size = os.path.getsize(path)
     if size > max_mb * 1024 * 1024:
@@ -844,7 +879,9 @@ def _human(n):
 def search(query, limit=5):
     """بحث بالاسم: بيرجع أول نتايج بعنوانها ومدتها ولينكها."""
     q = "ytsearch%d:%s" % (limit, query)
-    code, out, err, ms = _run(["-J", "--flat-playlist", q], timeout=90)
+    code, out, err, ms = _run(["-J", "--flat-playlist", "--extractor-args", "youtube:player_client=web_safari,android_vr", q], timeout=90)
+    if code != 0 or not (out or "").strip():
+        code, out, err, ms = _run(["-J", "--flat-playlist", "--extractor-args", "youtube:player_client=tv_simply", q], timeout=90)
     if code != 0 or not out.strip():
         return {"ok": False, "error": _friendly_error(err) or "البحث مش راضي يشتغل دلوقتي."}
     try:
@@ -2484,6 +2521,9 @@ def handle_callback(tg, assistant, cq):
             assistant.db.set_muted(chat_id, 1)
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
             return
+        if data.startswith("pk|"):
+            handle_pick(tg, assistant, chat_id, mid, data.split("|", 1)[1])
+            return
         if data.startswith("dl|"):
             mode = data.split("|", 1)[1]
             if mode == "p":
@@ -2568,6 +2608,77 @@ def announce_update(db, tg, assistant):
         traceback.print_exc()
     return sent
 
+
+
+
+# ---------------------------------------------------------------- البحث بالاسم
+SONG_HINTS = ("اغنية", "أغنية", "اغنيه", "أغنيه", "موسيقى", "موسيقي", "صوت", "mp3", "أغاني", "اغاني", "تراك", "track")
+SONG_VERBS = ("نزّل", "نزل", "حمّل", "حمل", "عايز", "عاوز", "هات", "جيب", "شغل")
+
+
+def song_query(text):
+    t = (text or "").strip()
+    low = t.lower()
+    if media.media_link_in(t):
+        return None
+    if not any(h in low for h in SONG_HINTS):
+        return None
+    if not any(v in low for v in SONG_VERBS):
+        return None
+    q = low
+    for w in SONG_HINTS + SONG_VERBS:
+        q = q.replace(w, " ")
+    q = " ".join(q.split()).strip(" :.-")
+    return q or None
+
+
+def dl_cooldown(assistant, chat_id, seconds=15):
+    """حد صغير بين تنزيل وتنزيل عشان أزراره المتكررة مش هي اللي تجيب 429."""
+    now = time.time()
+    last = assistant.last_dl.get(chat_id, 0)
+    if now - last < seconds:
+        return int(seconds - (now - last))
+    assistant.last_dl[chat_id] = now
+    return 0
+
+
+def handle_song_search(tg, assistant, chat_id, query):
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.send(chat_id, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
+        return
+    mid = tg.send_get_id(chat_id, "… بدور على: " + query)
+    res = media.search(query, 3)
+    if not res.get("ok") or not res.get("items"):
+        tg.edit(chat_id, mid, res.get("error") or "مفيش نتايج للاسم ده.")
+        return
+    items = res["items"]
+    assistant.db.set_setting("srch:%s" % chat_id, json.dumps(items, ensure_ascii=False))
+    lines = ["لقيتلك %d، اختار:" % len(items)]
+    for i, it in enumerate(items, 1):
+        lines.append("%d) %s — %s" % (i, it["title"], fmt_dur(it["duration"])))
+    kb = [[{"text": "%d 🎧" % i, "callback_data": "pk|%d" % (i - 1)} for i in range(1, len(items) + 1)]]
+    tg.edit(chat_id, mid, md_to_html("\n".join(lines)), html=True, keyboard=kb)
+
+
+def handle_pick(tg, assistant, chat_id, mid, idx):
+    try:
+        items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
+        item = items[int(idx)]
+    except Exception:
+        tg.edit(chat_id, mid, "الاختيار ده مش موجود، دوّر تاني.")
+        return
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.edit(chat_id, mid, "استنى %d ثانية وجرّب تاني 🙏" % wait)
+        return
+    tg.edit(chat_id, mid, "… بنزّل: " + item.get("title", "")[:60])
+    res = media.download(item.get("url") or "", FILES_DIR, audio_only=True)
+    if not res.get("ok"):
+        tg.edit(chat_id, mid, res.get("error") or "التنزيل فشل.")
+        return
+    sent = tg.send_file(chat_id, res["path"], res["name"])
+    tg.edit(chat_id, mid, ("تم ✅ %s (%s)" % (res["name"], res["size"])) if sent.get("ok") else "نزّلته بس مش عارف أبعته.")
 
 
 # ---------------------------------------------------------------- الصور
@@ -2710,6 +2821,10 @@ def run_download(tg, assistant, chat_id, mid, mode):
     if not url:
         tg.send(chat_id, "اللينك ضاع مني، ابعته تاني 🙏")
         return
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
+        return
     audio = mode == "a"
     quality = int(mode) if mode.isdigit() else "best"
     tg.edit(chat_id, mid, "… بنزّل %s" % ("الصوت" if audio else "الفيديو"))
@@ -2744,6 +2859,7 @@ class Assistant:
             env.get("GROQ_MODEL", ""),
         )
         self.last_image = {}
+        self.last_dl = {}
         self.owner_id = int(env["OWNER_ID"]) if env.get("OWNER_ID") else None
         if self.owner_id is None:
             saved = self.db.get_setting("owner_id")
@@ -3315,8 +3431,11 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             if ask_about_last_image(tg, assistant, chat_id, text):
                 return
             murl = media.media_link_in(text)
+            song = song_query(text) if not murl else None
             if murl:
                 handle_media(tg, assistant, chat_id, murl)
+            elif song:
+                handle_song_search(tg, assistant, chat_id, song)
             elif looks_like_tool(text):
                 _touch_conv(assistant, chat_id, text)
                 mid = tg.send_get_id(chat_id, "… بفكر")
