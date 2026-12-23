@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-8"
+BUILD = "games-9"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3824,7 +3824,9 @@ _AR_DROP = _re.compile("[\u064B-\u0652\u0670\u06D6-\u06ED\u0640]")
 def _norm(t):
     t = _AR_DROP.sub("", t or "")
     t = t.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").replace("ى", "ي")
-    return " ".join(t.split()).strip().lower()
+    t = _re.sub(r"[.,!?؟،؛:؛\"'«»…\-]", " ", t)  # ترانسكريبت الصوت بيحط نقط وعلامات
+    t = _re.sub(r"^(يا|لو سمحت|من فضلك)\s+", "", " ".join(t.split()).strip().lower())
+    return " ".join(t.split())
 
 
 QURAN_WORDS = {"قران", "القران", "قرءان", "مصحف", "المصحف"}
