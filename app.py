@@ -2611,6 +2611,18 @@ def announce_update(db, tg, assistant):
 
 
 
+# ---------------------------------------------------------------- سياسة الأغاني
+MUSIC_POLICY = ("مش بنزّل أغاني محمية بحقوق النشر 🎵\n"
+                "أقدر أديك اللينك الرسمي تسمعها منه: %s\n"
+                "ولو الملف بتاعك إنت أو لينك مسموح، ابعتهولي وأنا أنزّله.")
+
+
+def music_refusal(query):
+    q = (query or "").strip()
+    link = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(q) if q else "https://www.youtube.com"
+    return MUSIC_POLICY % link
+
+
 # ---------------------------------------------------------------- البحث بالاسم
 SONG_HINTS = ("اغنية", "أغنية", "اغنيه", "أغنيه", "موسيقى", "موسيقي", "صوت", "mp3", "أغاني", "اغاني", "تراك", "track")
 SONG_VERBS = ("نزّل", "نزل", "حمّل", "حمل", "عايز", "عاوز", "هات", "جيب", "شغل")
@@ -2643,42 +2655,13 @@ def dl_cooldown(assistant, chat_id, seconds=15):
 
 
 def handle_song_search(tg, assistant, chat_id, query):
-    wait = dl_cooldown(assistant, chat_id)
-    if wait:
-        tg.send(chat_id, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
-        return
-    mid = tg.send_get_id(chat_id, "… بدور على: " + query)
-    res = media.search(query, 3)
-    if not res.get("ok") or not res.get("items"):
-        tg.edit(chat_id, mid, res.get("error") or "مفيش نتايج للاسم ده.")
-        return
-    items = res["items"]
-    assistant.db.set_setting("srch:%s" % chat_id, json.dumps(items, ensure_ascii=False))
-    lines = ["لقيتلك %d، اختار:" % len(items)]
-    for i, it in enumerate(items, 1):
-        lines.append("%d) %s — %s" % (i, it["title"], fmt_dur(it["duration"])))
-    kb = [[{"text": "%d 🎧" % i, "callback_data": "pk|%d" % (i - 1)} for i in range(1, len(items) + 1)]]
-    tg.edit(chat_id, mid, md_to_html("\n".join(lines)), html=True, keyboard=kb)
+    """طلب أغنية بالاسم: مفيش تنزيل. رد واحد ثابت + اللينك الرسمي."""
+    tg.send_get_id(chat_id, md_to_html(music_refusal(query)), html=True)
 
 
 def handle_pick(tg, assistant, chat_id, mid, idx):
-    try:
-        items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
-        item = items[int(idx)]
-    except Exception:
-        tg.edit(chat_id, mid, "الاختيار ده مش موجود، دوّر تاني.")
-        return
-    wait = dl_cooldown(assistant, chat_id)
-    if wait:
-        tg.edit(chat_id, mid, "استنى %d ثانية وجرّب تاني 🙏" % wait)
-        return
-    tg.edit(chat_id, mid, "… بنزّل: " + item.get("title", "")[:60])
-    res = media.download(item.get("url") or "", FILES_DIR, audio_only=True)
-    if not res.get("ok"):
-        tg.edit(chat_id, mid, res.get("error") or "التنزيل فشل.")
-        return
-    sent = tg.send_file(chat_id, res["path"], res["name"])
-    tg.edit(chat_id, mid, ("تم ✅ %s (%s)" % (res["name"], res["size"])) if sent.get("ok") else "نزّلته بس مش عارف أبعته.")
+    """اختيار من نتايج الأغاني: نفس الرد الثابت، مش تنزيل."""
+    tg.edit(chat_id, mid, md_to_html(music_refusal(""), ), html=True)
 
 
 # ---------------------------------------------------------------- الصور
@@ -2825,7 +2808,10 @@ def run_download(tg, assistant, chat_id, mid, mode):
     if wait:
         tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
         return
-    audio = mode == "a"
+    if mode == "a":
+        tg.edit(chat_id, mid, md_to_html(music_refusal("")), html=True)
+        return
+    audio = False
     quality = int(mode) if mode.isdigit() else "best"
     tg.edit(chat_id, mid, "… بنزّل %s" % ("الصوت" if audio else "الفيديو"))
     res = media.download(url, FILES_DIR, quality=quality, audio_only=audio)
