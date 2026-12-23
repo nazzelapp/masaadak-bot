@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-13"
+BUILD = "games-14"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3875,6 +3875,26 @@ def _norm(t):
     return " ".join(t.split()).strip().lower()
 
 
+def _surah(cand):
+    """مطابقة سورة بصرامة معقولة: مش أي كلام قريب يبقى سورة."""
+    import difflib
+    cs = media.quran_matches(cand)
+    if not cs:
+        return None
+    n = _norm(cand)
+    best = None
+    for no, name in cs:
+        nn = _norm(name)
+        r = difflib.SequenceMatcher(None, n, nn).ratio()
+        if len(nn) <= 2:  # أسماء زي «ق» و«ص» و«طه» لازم تتقال بالظبط
+            r = 1.0 if n == nn else 0.0
+        elif n and (n in nn or nn in n):
+            r = 1.0
+        if best is None or r > best[0]:
+            best = (r, no, name)
+    return best[2] if best and best[0] >= 0.85 else None
+
+
 def _strip_verbs(parts):
     out = list(parts)
     while out and out[0] in VERB_WORDS:
@@ -3916,9 +3936,38 @@ def bare_intent(text):
             return (got, None)
     if core and len(core) <= 4:
         cand = " ".join(core)
-        if media.quran_matches(cand):
+        if _surah(cand):
             return ("quran", cand)
+    got = bring_intent(text)
+    if got:
+        return got
     return None
+
+
+BRING_VERBS = {"هات", "هاتلي", "هاتلى", "نزل", "نزله", "نزللي", "حمل", "حملي", "حملى", "نزل", "عايز", "عاوز",
+               "اريد", "اسمع", "سمعني", "وريني", "اعرض", "ابعت", "افتح", "جيب", "جيبلي", "هاتي"}
+
+
+def bring_intent(text):
+    """عائلة «هات/نزّل/عايز أسمع/وريني» + المفعول اللي بعدها بيحدد الطريق."""
+    n = _norm(text)
+    parts = n.split()
+    if not parts:
+        return None
+    if parts[0] not in BRING_VERBS and not (len(parts) > 1 and parts[1] in BRING_VERBS):
+        return None
+    core = [w for w in _strip_verbs(parts) if w not in ("لي", "لى", "من", "فضلك", "بليز", "بقى", "كده")]
+    if not core:
+        return ("ask", None)
+    for i, w in enumerate(core[:3]):
+        if w in QURAN_WORDS:
+            return ("quran", " ".join(core[i + 1:]).strip() or None)
+    joined = " ".join(core)
+    if any(w in ("فيديو", "فديو", "صوره", "صورة", "صور", "ملف", "اغنيه", "أغنية", "مقطع") for w in core):
+        return ("search", joined)
+    if _surah(joined) and len(core) <= 3:
+        return ("quran", joined)
+    return ("search", joined)
 
 
 def model_intent(assistant, text):
@@ -5387,8 +5436,23 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send(chat_id, assistant.command(chat_id, "/help") or "اكتب /help")
             elif kind == "menu":
                 tg.send_get_id(chat_id, "القائمة:", keyboard=menu_root(is_admin(assistant, chat_id, chat_id)))
+            elif kind == "search" and arg:
+                handle_name_search(tg, assistant, chat_id, arg)
+            elif kind == "ask":
+                tg.send_get_id(chat_id, "تحت أمرك — عايز إيه؟",
+                               keyboard=[[{"text": "📖 سورة", "callback_data": "mn|quran"}, {"text": "⬇️ تنزيل", "callback_data": "mn|dl"}],
+                                         [{"text": "🎮 ألعاب", "callback_data": "gm|menu"}, {"text": "🏆 الترتيب", "callback_data": "gm|top"}]])
+            elif kind == "unclear":
+                tg.send_get_id(chat_id, "مش متأكد فهمت — قصدك إيه؟",
+                               keyboard=[[{"text": "📖 سورة", "callback_data": "mn|quran"}, {"text": "⬇️ تنزيل", "callback_data": "mn|dl"}],
+                                         [{"text": "🎮 ألعاب", "callback_data": "gm|menu"}]])
+            elif kind == "chat":
+                pass
+            else:
+                tg.send(chat_id, "مش فاهم الطلب ده — جرّب صيغة تانية.")
             print("INTENT chat=%s kind=%s" % (chat_id, kind), flush=True)
-            return
+            if kind != "chat":
+                return
         stop_typing = threading.Event()
         threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
         try:
