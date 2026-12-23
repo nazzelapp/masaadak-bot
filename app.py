@@ -126,6 +126,13 @@ CREATE TABLE IF NOT EXISTS messages (
   content TEXT NOT NULL,
   ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS answer_cache (
+  chat_key TEXT NOT NULL,
+  q TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  ts TEXT,
+  PRIMARY KEY (chat_key, q)
+);
 CREATE TABLE IF NOT EXISTS knowledge (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   entry TEXT NOT NULL,
@@ -758,6 +765,24 @@ class Store:
                 (chat_id, since_day, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- كاش الإجابات المتكررة ----------
+    def cache_get(self, chat_key, q):
+        with self.lock:
+            row = self.db.execute("SELECT answer FROM answer_cache WHERE chat_key=? AND q=?", (chat_key, q)).fetchone()
+        return row["answer"] if row else None
+
+    def cache_put(self, chat_key, q, answer):
+        if not answer or len(answer) < 2:
+            return False
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO answer_cache (chat_key, q, answer, ts) VALUES (?,?,?,?) "
+                "ON CONFLICT(chat_key, q) DO UPDATE SET answer=excluded.answer, ts=excluded.ts",
+                (chat_key, q, answer[:2000], now_str()),
+            )
+            self.db.commit()
+        return True
 
     # ---------- التعلّم: معرفة وتقييم ----------
     def add_knowledge(self, entry, source="", created_by=0, status="pending"):
@@ -2290,13 +2315,15 @@ class Model:
         return self._gemini_call(model, system, messages)
 
     def _candidates(self, hint):
-        """ترتيب المحاولات: جيميني السريع، ثم Groq، ثم جيميني الأقوى، ثم الباقي."""
+        """ترتيب المحاولات: السريع للرسائل القصيرة، والأقوى أول للرسائل الطويلة/الصعبة."""
         out = []
         fast_g = self.model_name or "gemini-3.5-flash-lite"
+        if hint == "long" and self.strong_name:
+            out.append(("gemini", self.strong_name))
         out.append(("gemini", fast_g))
         if self.groq_key:
             out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
-        if self.strong_name:
+        if self.strong_name and hint != "long":
             out.append(("gemini", self.strong_name))
         for m in GEMINI_FALLBACKS:
             out.append(("gemini", m))
@@ -3243,7 +3270,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "typing-1"
+BUILD = "fast-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3431,6 +3458,15 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     if not requeue:
         assistant.db.add_message(mem, "user", text)
         _touch_conv(assistant, chat_id, text)
+    qkey = _re.sub(r"[^\w\s\u0600-\u06FF]", "", (text or "").lower()).strip()
+    qkey = " ".join(qkey.split())
+    if not requeue and len(qkey) >= 8:
+        cached = assistant.db.cache_get(str(chat_id), qkey)
+        if cached:
+            print("CACHE-HIT chat=%s len=%d" % (chat_id, len(cached)), flush=True)
+            assistant.db.add_message(mem, "assistant", cached)
+            LiveMessage(tg, chat_id, mid).finish(cached, answer_keyboard())
+            return cached
     messages = assistant.db.history(mem, 8)
     system = assistant.system_prompt(mem)
     live = LiveMessage(tg, chat_id, mid)
@@ -3439,7 +3475,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     for _ in range(3):
         parts = []
         try:
-            for piece in assistant.model.stream(system, messages):
+            hint = "long" if len(text or "") > 220 else ""
+            for piece in assistant.model.stream(system, messages, hint=hint):
                 gap = time.time() - last_at
                 if typing is not None:
                     if not typing.is_set():
@@ -5930,6 +5967,30 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                             out = {"ok": True, "report": weekly_report_text(assistant)}
                         else:
                             out = {"ok": True, "stats": db.stats(), "knowledge": db.knowledge_count(), "feedback": db.feedback_stats()}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/askprobe"):
+                import urllib.parse as _up4
+
+                qs = _up4.parse_qs(_up4.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        chat = int(qs.get("chat", ["0"])[0] or 0) or getattr(assistant, "owner_id", 0) or 0
+                        q = qs.get("q", ["قول تمام"])[0]
+                        t0 = time.time()
+                        ans = stream_answer(assistant.tg, assistant, chat, q, mid=0)
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "len": len(ans or ""),
+                               "cached": bool(assistant.db.cache_get(str(chat), " ".join(_re.sub(r"[^\w\s\u0600-\u06FF]", "", q.lower()).split())))}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
