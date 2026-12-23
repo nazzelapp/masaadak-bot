@@ -3465,7 +3465,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "gstyle-1"
+BUILD = "warm-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -6613,7 +6613,7 @@ def keep_typing(tg, chat_id, stop_event, every=4):
 
 
 # ---------------------------------------------------------------- إبقاء الخدمة صاحية
-def self_ping_loop(url, interval=600, startup=20):
+def self_ping_loop(url, interval=240, startup=15):
     """بينادي على عنوان الخدمة نفسها كل 10 دقايق، عشان Render ما ينيّمش النسخة المجانية."""
     if not url:
         return
