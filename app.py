@@ -782,6 +782,8 @@ def probe(url):
     return {
         "ok": True,
         "title": (info.get("title") or "فيديو")[:120],
+        "channel": (info.get("uploader") or info.get("channel") or "")[:60],
+        "categories": info.get("categories") or [],
         "duration": info.get("duration") or 0,
         "heights": sorted(heights, reverse=True)[:6],
         "uploader": info.get("uploader") or "",
@@ -892,12 +894,16 @@ def search(query, limit=5):
     for e in (info.get("entries") or [])[:limit]:
         if not e:
             continue
+        thumbs = e.get("thumbnails") or []
+        thumb = (thumbs[-1].get("url") if thumbs else e.get("thumbnail")) or ""
         items.append(
             {
                 "id": e.get("id") or "",
                 "title": (e.get("title") or "")[:100],
                 "duration": e.get("duration") or 0,
                 "url": e.get("url") or ("https://www.youtube.com/watch?v=" + (e.get("id") or "")),
+                "channel": (e.get("channel") or e.get("uploader") or "")[:60],
+                "thumb": thumb,
             }
         )
     return {"ok": True, "items": items, "ms": ms}
@@ -952,6 +958,23 @@ def quran_url(surah_no, reciter=None):
     key = reciter_key(reciter)
     base = RECITERS[key][0]
     return base + str(int(surah_no)).zfill(3) + ".mp3", key
+
+MUSIC_TITLE_HINTS = ("official audio", "official video", "lyrics", "lyric video", "remix",
+                     "أغنية", "اغنية", "كلمات", "ريمكس", "album", "single", "feat.", "ft.")
+
+
+def is_commercial_music(item):
+    """قرار من النتيجة نفسها: قناة Topic أو تصنيف Music أو عنوان أغنية."""
+    if not item:
+        return False
+    channel = (item.get("channel") or item.get("uploader") or "").lower()
+    title = (item.get("title") or "").lower()
+    cats = [str(c).lower() for c in (item.get("categories") or [])]
+    if channel.endswith("- topic") or channel.endswith("vevo"):
+        return True
+    if "music" in cats:
+        return True
+    return any(h in title for h in MUSIC_TITLE_HINTS)
 
 # ======================================================================
 # من الملف: brain.py
@@ -2625,23 +2648,31 @@ def music_refusal(query):
 
 # ---------------------------------------------------------------- البحث بالاسم
 SONG_HINTS = ("اغنية", "أغنية", "اغنيه", "أغنيه", "موسيقى", "موسيقي", "صوت", "mp3", "أغاني", "اغاني", "تراك", "track")
-SONG_VERBS = ("نزّل", "نزل", "حمّل", "حمل", "عايز", "عاوز", "هات", "جيب", "شغل")
+SONG_VERBS = ("نزّل", "نزل", "حمّل", "حمل", "عايز", "عاوز", "هات", "جيب", "شغل", "دور", "ابحث")
 
 
 def song_query(text):
+    """كلام من غير لينك معناه طلب بحث: نزّل/هات/دوّرلي على ..."""
     t = (text or "").strip()
     low = t.lower()
+    low = _re.sub(r"[\u064B-\u0652\u0670\u0640]", "", low)
     if media.media_link_in(t):
         return None
-    if not any(h in low for h in SONG_HINTS):
+    if any(q in low for q in ("؟", "ايه ", "ليه ", "ازاي ", "امتى ", "مين ")):
         return None
     if not any(v in low for v in SONG_VERBS):
         return None
-    q = low
-    for w in SONG_HINTS + SONG_VERBS:
-        q = q.replace(w, " ")
-    q = " ".join(q.split()).strip(" :.-")
-    return q or None
+    stop = set(SONG_HINTS) | set(SONG_VERBS) | {"لي", "على", "عن", "من", "فضلك", "لو", "سمحت", "يا", "فيديو", "مقطع"}
+    toks = []
+    for w in low.split():
+        w = w.strip(":.-،,")
+        if not w or w in stop:
+            continue
+        if any(w.startswith(v) for v in SONG_VERBS):
+            continue
+        toks.append(w)
+    q = " ".join(toks).strip()
+    return q if toks and (len(toks) >= 2 or len(toks[0]) >= 3) else None
 
 
 def dl_cooldown(assistant, chat_id, seconds=15):
@@ -2654,14 +2685,56 @@ def dl_cooldown(assistant, chat_id, seconds=15):
     return 0
 
 
-def handle_song_search(tg, assistant, chat_id, query):
-    """طلب أغنية بالاسم: مفيش تنزيل. رد واحد ثابت + اللينك الرسمي."""
-    tg.send_get_id(chat_id, md_to_html(music_refusal(query)), html=True)
+def handle_name_search(tg, assistant, chat_id, query):
+    """بحث بالاسم: نتايج بعنوانها ومدتها، وبعدها هو يختار."""
+    wait = dl_cooldown(assistant, chat_id, 10)
+    if wait:
+        tg.send(chat_id, "استنى %d ثانية بين كل بحث والتاني 🙏" % wait)
+        return
+    mid = tg.send_get_id(chat_id, "… بدور على: " + query)
+    res = media.search(query, 3)
+    if not res.get("ok") or not res.get("items"):
+        tg.edit(chat_id, mid, res.get("error") or "مفيش نتايج للاسم ده.")
+        return
+    items = res["items"]
+    assistant.db.set_setting("srch:%s" % chat_id, json.dumps(items, ensure_ascii=False))
+    lines = ["لقيتلك %d، اختار:" % len(items)]
+    for i, it in enumerate(items, 1):
+        lines.append("%d) %s — %s" % (i, it.get("title", "")[:70], fmt_dur(it.get("duration"))))
+    kb = [[{"text": "%d ▶️" % i, "callback_data": "pk|%d" % (i - 1)} for i in range(1, len(items) + 1)]]
+    tg.edit(chat_id, mid, md_to_html("\n".join(lines)), html=True, keyboard=kb)
+    for i, it in enumerate(items[:3], 1):
+        if it.get("thumb"):
+            tg.call("sendPhoto", {"chat_id": chat_id, "photo": it["thumb"],
+                                  "caption": "%d) %s" % (i, it.get("title", "")[:80])})
 
 
 def handle_pick(tg, assistant, chat_id, mid, idx):
-    """اختيار من نتايج الأغاني: نفس الرد الثابت، مش تنزيل."""
-    tg.edit(chat_id, mid, md_to_html(music_refusal(""), ), html=True)
+    """اختار نتيجة: لو أغنية تجارية -> لينك رسمي، غير كده -> جودات التنزيل."""
+    try:
+        items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
+        item = items[int(idx)]
+    except Exception:
+        tg.edit(chat_id, mid, "الاختيار ده مش موجود، دوّر تاني.")
+        return
+    url = item.get("url") or ""
+    info = media.probe(url)
+    if not info.get("ok"):
+        tg.edit(chat_id, mid, info.get("error") or "مش قادر أقرا اللينك ده.")
+        return
+    merged = dict(item)
+    merged.update({k: info.get(k) for k in ("title", "channel", "categories") if info.get(k)})
+    if media.is_commercial_music(merged):
+        tg.edit(chat_id, mid, md_to_html(music_refusal(merged.get("title") or "")), html=True)
+        return
+    assistant.db.set_setting("dl:%s" % chat_id, url)
+    head = "🎬 %s\n⏱️ %s" % (info.get("title") or "فيديو", fmt_dur(info.get("duration")))
+    kb = media_keyboard(info.get("heights"))
+    if not info.get("heights"):
+        head += "\n\nمفيش جودات متعددة، هينزّل أحسن حاجة متاحة."
+    else:
+        head += "\n\nاختار الجودة:"
+    tg.edit(chat_id, mid, md_to_html(head), html=True, keyboard=kb)
 
 
 # ---------------------------------------------------------------- الصور
@@ -2809,9 +2882,11 @@ def run_download(tg, assistant, chat_id, mid, mode):
         tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
         return
     if mode == "a":
-        tg.edit(chat_id, mid, md_to_html(music_refusal("")), html=True)
-        return
-    audio = False
+        info = media.probe(url)
+        if info.get("ok") and media.is_commercial_music(info):
+            tg.edit(chat_id, mid, md_to_html(music_refusal(info.get("title") or "")), html=True)
+            return
+    audio = mode == "a"
     quality = int(mode) if mode.isdigit() else "best"
     tg.edit(chat_id, mid, "… بنزّل %s" % ("الصوت" if audio else "الفيديو"))
     res = media.download(url, FILES_DIR, quality=quality, audio_only=audio)
@@ -3421,7 +3496,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             if murl:
                 handle_media(tg, assistant, chat_id, murl)
             elif song:
-                handle_song_search(tg, assistant, chat_id, song)
+                handle_name_search(tg, assistant, chat_id, song)
             elif looks_like_tool(text):
                 _touch_conv(assistant, chat_id, text)
                 mid = tg.send_get_id(chat_id, "… بفكر")
