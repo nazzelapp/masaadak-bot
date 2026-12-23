@@ -3243,7 +3243,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "learn-2"
+BUILD = "typing-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3417,7 +3417,7 @@ def _touch_conv(assistant, chat_id, text):
         traceback.print_exc()
 
 
-def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False):
+def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=None):
     """الرد بيتبني في رسالة واحدة وهي بتتعدّل. بترجع نص الرد."""
     mem = assistant.mem_for(chat_id)
     if not requeue and time_question(text):
@@ -3435,12 +3435,21 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False):
     system = assistant.system_prompt(mem)
     live = LiveMessage(tg, chat_id, mid)
     answer = ""
+    last_at = time.time()
     for _ in range(3):
         parts = []
         try:
             for piece in assistant.model.stream(system, messages):
+                gap = time.time() - last_at
+                if typing is not None:
+                    if not typing.is_set():
+                        typing.set()   # أول نص وصل: المؤشر يقف
+                    elif gap > 3.5:
+                        typing.clear()  # سكتة طويلة: المؤشر يرجع
+                        threading.Thread(target=keep_typing, args=(tg, chat_id, typing), daemon=True).start()
                 parts.append(piece)
                 live.set("".join(parts))
+                last_at = time.time()
         except brain.ModelError as e:
             msg = None
             if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
@@ -6222,6 +6231,9 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
     print("MSG chat=%s: %s" % (chat_id, text[:120]), flush=True)
+    # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
+    stop_typing = threading.Event()
+    threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
     try:
         if text.startswith("/del"):
             target = (msg.get("reply_to_message") or {}).get("message_id") if isinstance(msg, dict) else None
@@ -6292,8 +6304,6 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             print("INTENT chat=%s kind=%s" % (chat_id, kind), flush=True)
             if kind != "chat":
                 return
-        stop_typing = threading.Event()
-        threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
         try:
             if ask_about_last_image(tg, assistant, chat_id, text):
                 return
@@ -6321,7 +6331,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     reply = "حصل خطأ عندي: " + str(e)[:200]
                 tg.edit(chat_id, mid, md_to_html(reply, False), html=True, keyboard=answer_keyboard())
             else:
-                stream_answer(tg, assistant, chat_id, text)
+                stream_answer(tg, assistant, chat_id, text, typing=stop_typing)
         finally:
             stop_typing.set()
         print("TIMING chat=%s total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
