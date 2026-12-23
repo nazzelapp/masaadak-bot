@@ -133,6 +133,13 @@ CREATE TABLE IF NOT EXISTS answer_cache (
   ts TEXT,
   PRIMARY KEY (chat_key, q)
 );
+CREATE TABLE IF NOT EXISTS group_style (
+  chat_id INTEGER NOT NULL,
+  trait TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated TEXT,
+  PRIMARY KEY (chat_id, trait)
+);
 CREATE TABLE IF NOT EXISTS knowledge (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   entry TEXT NOT NULL,
@@ -765,6 +772,27 @@ class Store:
                 (chat_id, since_day, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- أسلوب الجروب (نطاق الجروب بس) ----------
+    def style_set(self, chat_id, trait, value):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO group_style (chat_id, trait, value, updated) VALUES (?,?,?,?) "
+                "ON CONFLICT(chat_id, trait) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+                (chat_id, trait, (value or "")[:400], now_str()),
+            )
+            self.db.commit()
+
+    def style_of(self, chat_id):
+        with self.lock:
+            rows = self.db.execute("SELECT trait, value FROM group_style WHERE chat_id=?", (chat_id,)).fetchall()
+        return {r["trait"]: r["value"] for r in rows}
+
+    def style_wipe(self, chat_id):
+        with self.lock:
+            cur = self.db.execute("DELETE FROM group_style WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+            return cur.rowcount
 
     # ---------- كاش الإجابات المتكررة ----------
     def cache_get(self, chat_key, q):
@@ -3437,7 +3465,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "speed-1"
+BUILD = "gstyle-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3834,6 +3862,12 @@ def handle_callback(tg, assistant, cq):
                     g_begin(tg, chat_id)
             elif what == "ans" and len(parts) > 2:
                 g_answer(tg, assistant, chat_id, uid, nm, parts[2])
+            elif what == "wipe_style":
+                if not is_admin(assistant, chat_id, uid):
+                    tg.send(chat_id, "ده للمسؤول بس.")
+                    return
+                n = assistant.db.style_wipe(int(chat_id))
+                tg.send(chat_id, "مسحت ذاكرة أسلوب الجروب (%d خاصية)." % n)
             elif what == "end":
                 g_end(tg, assistant, chat_id, uid, nm)
             elif what == "spicy":
@@ -5063,6 +5097,51 @@ def knowledge_screen(tg, assistant, chat_id):
         tg.send_get_id(chat_id, md_to_html("#%d — %s%s" % (r["id"], r["entry"], src)), html=True, keyboard=kb)
 
 
+# ---------------------------------------------------------------- أسلوب الجروب (نطاق الجروب بس)
+def style_block(assistant, chat_id):
+    """أسلوب الجروب ده لوحده. الجروبات بتتبدأ بـ-id سالب، والشات الفردي id موجب — فمفيش تسريب."""
+    if int(chat_id) >= 0:
+        return ""
+    rows = assistant.db.style_of(int(chat_id))
+    if not rows:
+        return ""
+    lines = ["- %s: %s" % (k, v) for k, v in rows.items()]
+    return ("\n\nأسلوب الجروب ده (اتعلمته من كلامهم هنا، استخدمه في النبرة بس — وماتنسبش كلام لحد):\n"
+            + "\n".join(lines))
+
+
+def learn_group_style(assistant, chat_id):
+    """بيتعلم أسلوب الجروب من آخر رسايله، وبيحفظه تحت مفتاح الجروب بس. مفيش أي بروفايل لأفراد."""
+    if int(chat_id) >= 0:
+        return 0
+    hist = assistant.db.history(int(chat_id), 30)
+    if len(hist) < 8:
+        return 0
+    sample = "\n".join(((m.get("content") or "")[:200]) for m in hist[-30:])
+    system = ("اقرأ كلام الجروب ده واستخرج ٣ لخواص الأسلوب بس: اللهجة، نوع النكات، المواضيع المتكررة. "
+              "ممنوع أي اسم شخص أو رقم أو معلومة شخصية. رد JSON بس: "
+              "{\"لهجة\":\"...\",\"نكات\":\"...\",\"مواضيع\":\"...\"} وكل قيمة قصيرة (أقل من ٦٠ حرف).")
+    try:
+        out = assistant.model.reply(system, [{"role": "user", "content": sample[:3000]}], hint="")
+    except Exception as e:
+        print("STYLE-MODEL-FAIL %s" % str(e)[:120], flush=True)
+        return 0
+    import json as _json
+    try:
+        m = _re.search(r"\{.*\}", out or "", _re.S)
+        data = _json.loads(m.group(0)) if m else {}
+    except Exception:
+        return 0
+    saved = 0
+    for k in ("لهجة", "نكات", "مواضيع"):
+        v = (data.get(k) or "").strip()
+        if v and len(v) < 200:
+            assistant.db.style_set(int(chat_id), k, v)
+            saved += 1
+    print("STYLE-LEARN chat=%s saved=%d" % (chat_id, saved), flush=True)
+    return saved
+
+
 def g_top(tg, assistant, chat_id):
     rows = assistant.db.top_scores(chat_id, 7)
     if not rows:
@@ -5086,6 +5165,7 @@ def g_cfg_screen(tg, assistant, chat_id):
           [{"text": "👤 مين يبدأ", "callback_data": "gm|tgl|who"}],
           [{"text": "⏱️ وقت الإجابة", "callback_data": "gm|tgl|answer_secs"}],
           [{"text": "🃏 درجة الجرأة: %d/3" % int(cfg.get("intensity") or 1), "callback_data": "gm|tgl|intensity"}],
+          [{"text": "🧽 امسح ذاكرة الجروب", "callback_data": "gm|wipe_style"}],
           [{"text": "↩️ رجوع", "callback_data": "gm|menu"}]]
     tg.send_get_id(chat_id, md_to_html(txt), html=True, keyboard=kb)
 
@@ -5782,7 +5862,7 @@ class Assistant:
         return SYSTEM_PROMPT.format(
             now=clock_facts(),
             tools=TOOLS_SPEC,
-        ) + extra + "\n\nحقائق محفوظة:\n" + memory + knowledge_block(self)
+        ) + extra + "\n\nحقائق محفوظة:\n" + memory + knowledge_block(self) + style_block(self, chat_id)
 
     # ---- تنفيذ أداة ----
     PRIVATE_TOOLS = ("download_file", "set_reminder", "list_reminders", "remember", "forget")
@@ -6658,6 +6738,13 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             if assistant.db.set_feedback_note(chat_id, (msg.get("from") or {}).get("id") or 0, text):
                 tg.send(chat_id, "اتسجلت الملاحظة، شكراً 🫡")
                 return
+        if int(chat_id) < 0:
+            try:
+                assistant.db.set_setting("gcount:%s" % chat_id, str(int(assistant.db.get_setting("gcount:%s" % chat_id) or 0) + 1))
+                if int(assistant.db.get_setting("gcount:%s" % chat_id) or 0) % 20 == 0:
+                    threading.Thread(target=lambda: learn_group_style(assistant, chat_id), daemon=True).start()
+            except Exception:
+                pass
         bi = bare_intent(text)
         if not bi and looks_like_request(text):
             bi = model_intent(assistant, text)
