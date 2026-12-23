@@ -350,6 +350,10 @@ class Store:
         return [dict(r) for r in rows]
 
 
+    def add_note(self, chat_id, text):
+        """ملاحظة تشغيل في تاريخ المحادثة عشان الموديل يشوف اللي بيحصل."""
+        self.add_message(chat_id, "note", text)
+
     def last_user(self, chat_id):
         with self.lock:
             row = self.db.execute(
@@ -808,7 +812,7 @@ def _fmt(height):
     return "bv*+ba/b"
 
 
-def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB, name_hint=""):
+def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB, name_hint="", progress=None):
     """بينزّل اللينك وبيرجع مسار الملف واسمه وحجمه."""
     os.makedirs(outdir, exist_ok=True)
     for f in os.listdir(outdir):
@@ -828,7 +832,8 @@ def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB, name_
     used = ""
     for attempt, client in enumerate(YT_CLIENTS):
         extra = ["--extractor-args", "youtube:player_client=" + client] if "youtu" in url else []
-        code, out, err, ms = _run(args + extra + [url])
+        code, out, err, ms = _run_stream(args + extra + [url], progress=progress)
+        err = out[-1200:] if code != 0 else err
         files = [os.path.join(outdir, f) for f in os.listdir(outdir) if f.startswith("dl-")]
         if code == 0 and files:
             used = client if extra else ""
@@ -1019,6 +1024,59 @@ def quran_text(surah_no):
         return text, len(ayahs)
     except Exception:
         return None
+
+MP3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+MP3_RATES = [44100, 48000, 32000]
+
+
+def mp3_duration(path):
+    """مدة الملف بالثواني من هيدر mp3 (من غير مكتبات)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            data = f.read(400000)
+        i = data.find(b"\xff")
+        while 0 <= i < len(data) - 4:
+            if data[i + 1] & 0xE0 == 0xE0:
+                bi = (data[i + 2] >> 4) & 0xF
+                si = (data[i + 2] >> 2) & 0x3
+                if bi and si:
+                    br = MP3_BITRATES[bi] * 1000
+                    if br:
+                        return int(size * 8 / br)
+            i = data.find(b"\xff", i + 1)
+    except Exception:
+        pass
+    return 0
+
+
+def _run_stream(args, timeout=DL_TIMEOUT, progress=None):
+    """زي _run بس بيقرا سطور yt-dlp وهو شغال عشان نعرض النسبة."""
+    cmd = [_ytdlp(), "--no-warnings", "--no-playlist", "--newline"] + args
+    lines = []
+    t0 = time.time()
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, env=_env(), bufsize=1)
+    except Exception as e:
+        return 1, "", str(e), 0
+    try:
+        for line in p.stdout:
+            lines.append(line)
+            if progress:
+                m = re.search(r"\[download\]\s+([\d.]+)%\s+of\s+~?\s*([\d.]+\s*\w+)", line)
+                if m:
+                    try:
+                        progress(float(m.group(1)), m.group(2).strip())
+                    except Exception:
+                        pass
+            if time.time() - t0 > timeout:
+                p.kill()
+                break
+    except Exception:
+        pass
+    code = p.wait()
+    return code, "".join(lines), "", int((time.time() - t0) * 1000)
 
 # ======================================================================
 # من الملف: brain.py
@@ -2717,6 +2775,428 @@ def announce_update(db, tg, assistant):
 
 
 
+# ---------------------------------------------------------------- رسالة التقدم
+class ProgressMsg:
+    """رسالة واحدة بتتعدّل وهي بتشتغل: المرحلة، النسبة، والوقت — من غير ما تسيب الشاشة ساكتة."""
+
+    def __init__(self, tg, chat_id, text="… لحظة"):
+        self.tg = tg
+        self.chat_id = chat_id
+        self.t0 = time.time()
+        self.last = 0.0
+        self.txt = text
+        self.mid = tg.send_get_id(chat_id, text)
+
+    def elapsed(self):
+        return int(time.time() - self.t0)
+
+    def update(self, text, force=False):
+        now = time.time()
+        if not force and (now - self.last < 2.0 or text == self.txt):
+            return
+        if self.mid and self.tg.edit(self.chat_id, self.mid, text):
+            self.last = now
+            self.txt = text
+
+    def stage(self, what, extra=""):
+        self.update("%s%s · %dث" % (what, (" " + extra) if extra else "", self.elapsed()), force=True)
+
+    def done(self, text, keyboard=None):
+        if self.mid:
+            self.tg.edit(self.chat_id, self.mid, md_to_html(text), html=True, keyboard=keyboard)
+        else:
+            self.tg.send(self.chat_id, text)
+
+
+def typing_while(tg, chat_id, stop_event, every=4):
+    while not stop_event.is_set():
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        stop_event.wait(every)
+
+
+# ---------------------------------------------------------------- القرآن
+def quran_request(text):
+    """هل الرسالة طلب سورة؟ بيرجع الجزء اللي فيه اسم السورة أو None."""
+    t = (text or "").strip()
+    if not t or media.media_link_in(t):
+        return None
+    low = _re.sub(r"[\u064B-\u0652\u0670\u0640]", "", t)
+    if "سوره" in low or "سورة" in low:
+        low = _re.sub(r"(سوره|سورة)\s*", "", low)
+    elif not any(v in low for v in ("نزل", "نزّل", "هات", "جيب", "شغل", "ابحث")):
+        return None
+    q = low
+    for w in ("نزل", "نزّل", "هات", "جيب", "شغل", "ابحث", "لي", "على", "عن", "يا", "من", "فضلك", "بصوت", "صوت", "القارئ", "قارئ", "الشيخ", "شيخ"):
+        q = q.replace(w, " ")
+    q = " ".join(q.split()).strip(" :.-،,")
+    if not q:
+        return None
+    return q if media.quran_matches(q) else None
+
+
+def reciter_of(assistant, chat_id):
+    return assistant.db.get_setting("reciter:%s" % chat_id) or media.DEFAULT_RECITER
+
+
+def surah_buttons(surah_no):
+    rows = []
+    row = []
+    for key in list(media.RECITERS)[:6]:
+        row.append({"text": media.RECITERS[key][1].split()[0], "callback_data": "qau|%d|%s" % (surah_no, key)})
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "📖 نص السورة", "callback_data": "qtx|%d" % surah_no}])
+    return rows
+
+
+def handle_quran(tg, assistant, chat_id, query):
+    cands = media.quran_matches(query)
+    if not cands:
+        tg.send(chat_id, "مش لاقي سورة بالاسم ده. اكتب اسمها زي ما بتقولها، أو رقمها من ١ لـ ١١٤.")
+        return
+    if len(cands) > 1:
+        kb = [[{"text": "%d) %s" % (n, name), "callback_data": "qsl|%d" % n} for n, name in cands[:4]]]
+        tg.send_get_id(chat_id, "في أكتر من سورة قريبة من الاسم ده، اختار:", keyboard=kb)
+        return
+    n, name = cands[0]
+    last = reciter_of(assistant, chat_id)
+    head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
+    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n))
+
+
+def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
+    assistant.db.set_setting("reciter:%s" % chat_id, reciter)
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
+        return
+    url, key = media.quran_url(surah_no, reciter)
+    name = media.QURAN_SURAHS[int(surah_no) - 1]
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_note(mem, "طلب سورة %s بصوت %s — بدأ التنزيل." % (name, media.RECITERS[key][1]))
+    pm = ProgressMsg(tg, chat_id, "… بنزّل سورة %s" % name)
+    stop = threading.Event()
+    threading.Thread(target=typing_while, args=(tg, chat_id, stop), daemon=True).start()
+
+    def on_prog(pct, size):
+        pm.update("… بنزّل سورة %s %d%% من %s · %dث" % (name, int(pct), size, pm.elapsed()))
+
+    hint = "سورة %s — %s" % (name, media.RECITERS[key][1])
+    try:
+        res = media.download(url, FILES_DIR, name_hint=hint, progress=on_prog)
+    finally:
+        stop.set()
+    if not res.get("ok"):
+        pm.done(res.get("error") or "التنزيل فشل.")
+        return
+    dur = media.mp3_duration(res["path"])
+    sent = tg.send_audio(chat_id, res["path"], title="سورة %s" % name,
+                         performer=media.RECITERS[key][1], duration=dur, caption=hint)
+    assistant.db.add_note(mem, "اتنزلت سورة %s بصوت %s، الملف %s، واتبعت في الشات." % (name, media.RECITERS[key][1], res.get("size")))
+    pm.done("تم ✅ سورة %s — %s (%s) في %d ثانية" % (name, media.RECITERS[key][1], res.get("size"), pm.elapsed()))
+    print("QURAN surah=%d reciter=%s ms=%d size=%s dur=%d ok=%s" % (surah_no, key, pm.elapsed() * 1000, res.get("size"), dur, sent.get("ok")), flush=True)
+
+
+def quran_send_text(tg, assistant, chat_id, mid, surah_no):
+    tg.edit(chat_id, mid, "… بجيب نص السورة")
+    got = media.quran_text(surah_no)
+    if not got:
+        tg.edit(chat_id, mid, "مش قادر أجيب نص السورة دلوقتي. جرّب تاني.")
+        return
+    text, count = got
+    name = media.QURAN_SURAHS[int(surah_no) - 1]
+    tg.edit(chat_id, mid, "سورة %s — %d آية" % (name, count))
+    for chunk in md_chunks(text, 3800):
+        tg.send(chat_id, chunk)
+
+
+# ---------------------------------------------------------------- سياسة الأغاني
+MUSIC_POLICY = ("مش بنزّل أغاني محمية بحقوق النشر 🎵\n"
+                "أقدر أديك اللينك الرسمي تسمعها منه: %s\n"
+                "ولو الملف بتاعك إنت أو لينك مسموح، ابعتهولي وأنا أنزّله.")
+
+
+def music_refusal(query):
+    q = (query or "").strip()
+    link = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(q) if q else "https://www.youtube.com"
+    return MUSIC_POLICY % link
+
+
+# ---------------------------------------------------------------- البحث بالاسم
+SONG_HINTS = ("اغنية", "أغنية", "اغنيه", "أغنيه", "موسيقى", "موسيقي", "صوت", "mp3", "أغاني", "اغاني", "تراك", "track")
+SONG_VERBS = ("نزّل", "نزل", "حمّل", "حمل", "عايز", "عاوز", "هات", "جيب", "شغل", "دور", "ابحث")
+
+
+def song_query(text):
+    """كلام من غير لينك معناه طلب بحث: نزّل/هات/دوّرلي على ..."""
+    t = (text or "").strip()
+    low = t.lower()
+    low = _re.sub(r"[\u064B-\u0652\u0670\u0640]", "", low)
+    if media.media_link_in(t):
+        return None
+    if any(q in low for q in ("؟", "ايه ", "ليه ", "ازاي ", "امتى ", "مين ")):
+        return None
+    if not any(v in low for v in SONG_VERBS):
+        return None
+    stop = set(SONG_HINTS) | set(SONG_VERBS) | {"لي", "على", "عن", "من", "فضلك", "لو", "سمحت", "يا", "فيديو", "مقطع"}
+    toks = []
+    for w in low.split():
+        w = w.strip(":.-،,")
+        if not w or w in stop:
+            continue
+        if any(w.startswith(v) for v in SONG_VERBS):
+            continue
+        toks.append(w)
+    q = " ".join(toks).strip()
+    return q if toks and (len(toks) >= 2 or len(toks[0]) >= 3) else None
+
+
+def dl_cooldown(assistant, chat_id, seconds=15):
+    """حد صغير بين تنزيل وتنزيل عشان أزراره المتكررة مش هي اللي تجيب 429."""
+    now = time.time()
+    last = assistant.last_dl.get(chat_id, 0)
+    if now - last < seconds:
+        return int(seconds - (now - last))
+    assistant.last_dl[chat_id] = now
+    return 0
+
+
+def handle_name_search(tg, assistant, chat_id, query):
+    """بحث بالاسم: نتايج بعنوانها ومدتها، وبعدها هو يختار."""
+    wait = dl_cooldown(assistant, chat_id, 10)
+    if wait:
+        tg.send(chat_id, "استنى %d ثانية بين كل بحث والتاني 🙏" % wait)
+        return
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_note(mem, "طلب بحث بالاسم عن: %s" % query)
+    mid = tg.send_get_id(chat_id, "… بدور على: " + query)
+    res = media.search(query, 5)
+    if not res.get("ok") or not res.get("items"):
+        tg.edit(chat_id, mid, res.get("error") or "مفيش نتايج للاسم ده.")
+        return
+    items = res["items"]
+    assistant.db.set_setting("srch:%s" % chat_id, json.dumps(items, ensure_ascii=False))
+    lines = ["لقيتلك %d، اختار:" % len(items)]
+    for i, it in enumerate(items, 1):
+        lines.append("%d) %s — %s" % (i, it.get("title", "")[:70], fmt_dur(it.get("duration"))))
+    kb = [[{"text": "%d ▶️" % i, "callback_data": "pk|%d" % (i - 1)} for i in range(1, len(items) + 1)]]
+    tg.edit(chat_id, mid, md_to_html("\n".join(lines)), html=True, keyboard=kb)
+    for i, it in enumerate(items[:5], 1):
+        if it.get("thumb"):
+            tg.call("sendPhoto", {"chat_id": chat_id, "photo": it["thumb"],
+                                  "caption": "%d) %s" % (i, it.get("title", "")[:80])})
+
+
+def handle_pick(tg, assistant, chat_id, mid, idx):
+    """اختار نتيجة: لو أغنية تجارية -> لينك رسمي، غير كده -> جودات التنزيل."""
+    try:
+        items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
+        item = items[int(idx)]
+    except Exception:
+        tg.edit(chat_id, mid, "الاختيار ده مش موجود، دوّر تاني.")
+        return
+    url = item.get("url") or ""
+    info = media.probe(url)
+    if not info.get("ok"):
+        tg.edit(chat_id, mid, info.get("error") or "مش قادر أقرا اللينك ده.")
+        return
+    merged = dict(item)
+    merged.update({k: info.get(k) for k in ("title", "channel", "categories") if info.get(k)})
+    if media.is_commercial_music(merged):
+        tg.edit(chat_id, mid, md_to_html(music_refusal(merged.get("title") or "")), html=True)
+        return
+    assistant.db.set_setting("dl:%s" % chat_id, url)
+    head = "🎬 %s\n⏱️ %s" % (info.get("title") or "فيديو", fmt_dur(info.get("duration")))
+    kb = media_keyboard(info.get("heights"))
+    if not info.get("heights"):
+        head += "\n\nمفيش جودات متعددة، هينزّل أحسن حاجة متاحة."
+    else:
+        head += "\n\nاختار الجودة:"
+    tg.edit(chat_id, mid, md_to_html(head), html=True, keyboard=kb)
+
+
+# ---------------------------------------------------------------- الصور
+IMAGE_MAX = 4 * 1024 * 1024  # 4 ميجا كفاية لسكرين شوت وصورة موبايل
+
+
+def pick_image(msg):
+    """أكبر نسخة من الصورة، أو ملف صورة اتبعت كـdocument."""
+    photos = msg.get("photo") or []
+    if photos:
+        best = max(photos, key=lambda p: (p.get("file_size") or 0) * 1 + (p.get("width") or 0) * 1000)
+        return best.get("file_id"), "image/jpeg", best.get("file_size") or 0
+    doc = msg.get("document") or {}
+    mime = (doc.get("mime_type") or "").lower()
+    if mime.startswith("image/"):
+        return doc.get("file_id"), mime, doc.get("file_size") or 0
+    return None, None, 0
+
+
+def refers_to_image(text):
+    t = (text or "").strip()
+    if not t:
+        return False
+    keys = ("صورة", "صوره", "الشاشة", "سكرين", "سكرين شوت", "مكتوب", "الصور", "الصورة دي",
+            "فيها إيه", "فيها ايه", "اللي فوق", "اللي تحت", "الرسم", "الشكل", "اللقطة")
+    return any(k in t for k in keys)
+
+
+def handle_image(tg, assistant, chat_id, msg, caption=""):
+    """صورة -> تحليل. بترجع True لو اتعاملنا معاها."""
+    fid, mime, size = pick_image(msg)
+    if not fid:
+        return False
+    if size and size > IMAGE_MAX:
+        tg.send(chat_id, "الصورة كبيرة أوي عليّا 🙏 ابعتلي نسخة أصغر (أقل من ٤ ميجا).")
+        return True
+    mid = tg.send_get_id(chat_id, "… بص في الصورة")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للصورة، ابعتها تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=60)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
+        return True
+    assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_message(mem, "user", "[صورة] " + (caption or "").strip())
+    try:
+        answer = assistant.model.vision(
+            assistant.system_prompt(mem),
+            assistant.hist(mem, 6)[:-1],
+            base64.b64encode(body).decode(),
+            mime or "image/jpeg",
+            caption or "",
+        )
+    except Exception as e:
+        traceback.print_exc()
+        answer = getattr(e, "friendly", None) or "مش قادر أقرا الصورة دلوقتي. جرّب تاني بعد شوية."
+        tg.edit(chat_id, mid, answer)
+        return True
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.edit(chat_id, mid, md_to_html(answer), html=True, keyboard=answer_keyboard())
+    print("IMAGE chat=%s bytes=%d answer=%d" % (chat_id, len(body), len(answer)), flush=True)
+    return True
+
+
+def ask_about_last_image(tg, assistant, chat_id, text):
+    """سؤال بعد صورة: بنبعت نفس الصورة تاني مع السؤال."""
+    item = getattr(assistant, "last_image", {}).get(chat_id)
+    if not item:
+        return False
+    body, mime, ts = item
+    if time.time() - ts > 900:
+        assistant.last_image.pop(chat_id, None)
+        return False
+    if not refers_to_image(text):
+        return False
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_message(mem, "user", text)
+    mid = tg.send_get_id(chat_id, "… بشوف الصورة تاني")
+    try:
+        answer = assistant.model.vision(
+            assistant.system_prompt(mem), assistant.hist(mem, 6)[:-1],
+            base64.b64encode(body).decode(), mime, text,
+        )
+    except Exception as e:
+        answer = getattr(e, "friendly", None) or "مش قادر أقرا الصورة دلوقتي."
+        tg.edit(chat_id, mid, answer)
+        return True
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.edit(chat_id, mid, md_to_html(answer), html=True, keyboard=answer_keyboard())
+    return True
+
+
+# ---------------------------------------------------------------- تنزيل الميديا
+def fmt_dur(sec):
+    try:
+        sec = int(sec or 0)
+    except Exception:
+        sec = 0
+    if sec >= 3600:
+        return "%d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+def media_keyboard(heights):
+    rows = []
+    hs = [h for h in (heights or []) if h >= 360][:3]
+    if hs:
+        rows.append([{"text": "%dp" % h, "callback_data": "dl|%d" % h} for h in hs])
+    rows.append([{"text": "🎧 صوت MP3", "callback_data": "dl|a"}])
+    return rows
+
+
+def handle_media(tg, assistant, chat_id, url):
+    """لينك فيديو: بنوصفه الأول، وبعدين هو يختار الجودة."""
+    assistant.db.set_setting("dl:%s" % chat_id, url)
+    mid = tg.send_get_id(chat_id, "… بشوف اللينك")
+    info = media.probe(url)
+    if not info.get("ok"):
+        tg.edit(chat_id, mid, info.get("error") or "مش قادر أقرا اللينك ده.", keyboard=[[{"text": "🔁 جرّب تاني", "callback_data": "dl|p"}]])
+        return
+    if info.get("is_live"):
+        tg.edit(chat_id, mid, "ده بث مباشر، مش هينفع يتنزّل كملف.")
+        return
+    head = "🎬 %s\n⏱️ %s" % (info.get("title") or "فيديو", fmt_dur(info.get("duration")))
+    if not info.get("heights"):
+        head += "\n\nمفيش جودات متعددة، هينزّل أحسن حاجة متاحة."
+    else:
+        head += "\n\nاختار الجودة:"
+    tg.edit(chat_id, mid, md_to_html(head), html=True, keyboard=media_keyboard(info.get("heights")))
+
+
+def run_download(tg, assistant, chat_id, mid, mode):
+    url = assistant.db.get_setting("dl:%s" % chat_id) or ""
+    if not url:
+        tg.send(chat_id, "اللينك ضاع مني، ابعته تاني 🙏")
+        return
+    if mode == "a":
+        info = media.probe(url)
+        if info.get("ok") and media.is_commercial_music(info):
+            tg.edit(chat_id, mid, md_to_html(music_refusal(info.get("title") or "")), html=True)
+            return
+    wait = dl_cooldown(assistant, chat_id)
+    if wait:
+        tg.edit(chat_id, mid, "استنى %d ثانية بين كل تنزيل والتاني 🙏" % wait)
+        return
+    audio = mode == "a"
+    quality = int(mode) if mode.isdigit() else "best"
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_note(mem, "طلب تنزيل من اللينك: %s — بدأ." % url[:120])
+    pm = ProgressMsg(tg, chat_id, "… بنزّل")
+    stop = threading.Event()
+    threading.Thread(target=typing_while, args=(tg, chat_id, stop), daemon=True).start()
+
+    def on_prog(pct, size):
+        pm.update("… بنزّل %d%% من %s · %dث" % (int(pct), size, pm.elapsed()))
+
+    try:
+        res = media.download(url, FILES_DIR, quality=quality, audio_only=audio, progress=on_prog)
+    finally:
+        stop.set()
+    if not res.get("ok"):
+        assistant.db.add_note(mem, "التنزيل فشل: %s" % (res.get("error") or "سبب غير معروف"))
+        pm.done(res.get("error") or "التنزيل فشل.", [[{"text": "🔁 جرّب تاني", "callback_data": "dl|%s" % mode}]])
+        return
+    if res["path"].lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
+        sent = tg.send_video(chat_id, res["path"], caption=res["name"])
+    else:
+        sent = tg.send_file(chat_id, res["path"], res["name"])
+    if sent.get("ok"):
+        assistant.db.add_note(mem, "اتنزّل %s (%s) واتبعت في الشات." % (res["name"], res["size"]))
+        pm.done("تم ✅ %s (%s) في %d ثانية" % (res["name"], res["size"], pm.elapsed()))
+    else:
+        pm.done("نزّلته بس مش عارف أبعته: %s" % str(sent.get("description", ""))[:120])
+
+
 # ---------------------------------------------------------------- القرآن
 def quran_request(text):
     """هل الرسالة طلب سورة؟ بيرجع الجزء اللي فيه اسم السورة أو None."""
@@ -2960,7 +3440,7 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
     try:
         answer = assistant.model.vision(
             assistant.system_prompt(mem),
-            assistant.db.history(mem, 6)[:-1],
+            assistant.hist(mem, 6)[:-1],
             base64.b64encode(body).decode(),
             mime or "image/jpeg",
             caption or "",
@@ -2992,7 +3472,7 @@ def ask_about_last_image(tg, assistant, chat_id, text):
     mid = tg.send_get_id(chat_id, "… بشوف الصورة تاني")
     try:
         answer = assistant.model.vision(
-            assistant.system_prompt(mem), assistant.db.history(mem, 6)[:-1],
+            assistant.system_prompt(mem), assistant.hist(mem, 6)[:-1],
             base64.b64encode(body).decode(), mime, text,
         )
     except Exception as e:
@@ -3100,6 +3580,17 @@ class Assistant:
             saved = self.db.get_setting("owner_id")
             if saved:
                 self.owner_id = int(saved)
+
+    def hist(self, mem, limit=8):
+        """تاريخ المحادثة كما يراه الموديل: ملاحظات التشغيل بتتحول لكلام مستخدم."""
+        rows = self.db.history(mem, limit)
+        out = []
+        for m in rows:
+            if m["role"] == "note":
+                out.append({"role": "user", "content": "[ملاحظة تشغيل] " + m["content"]})
+            else:
+                out.append(m)
+        return out
 
     # ---- الذاكرة كاملة في البرومبت ----
     def system_prompt(self, chat_id):
@@ -3249,7 +3740,7 @@ class Assistant:
             return answer
         if not queued:
             self.db.add_message(mem, "user", text)
-        messages = self.db.history(mem, 8)
+        messages = self.hist(mem, 8)
         system = self.system_prompt(mem)
         answer = ""
         for _ in range(3):
@@ -3445,6 +3936,11 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     elif not url:
                         out = {"ok": False, "error": "no url"}
                     else:
+                        dl_mem = assistant.mem_for(chat) if hasattr(assistant, "mem_for") else chat
+                        try:
+                            assistant.db.add_note(dl_mem, "طلب تنزيل من اللينك: %s — بدأ." % url[:120])
+                        except Exception:
+                            pass
                         res = media.download(
                             url,
                             FILES_DIR,
@@ -3454,6 +3950,10 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         if res.get("ok"):
                             target = getattr(assistant, "owner_id", None) or int(qs.get("chat", ["0"])[0])
                             sent = tg_holder["tg"].send_file(target, res["path"], res["name"])
+                            try:
+                                assistant.db.add_note(dl_mem, "اتنزّل %s (%s) واتبعت في الشات." % (res.get("name"), res.get("size")))
+                            except Exception:
+                                pass
                             out = {
                                 "ok": bool(sent.get("ok")),
                                 "name": res.get("name"),
@@ -3500,10 +4000,12 @@ def start_health_server(db, me, assistant_handle, assistant=None):
             if self.path.startswith("/selftest"):
                 import urllib.parse as _up
 
-                q = _up.parse_qs(_up.urlparse(self.path).query).get("q", ["قول تمام في كلمة واحدة"])[0]
+                _qs = _up.parse_qs(_up.urlparse(self.path).query)
+                q = _qs.get("q", ["قول تمام في كلمة واحدة"])[0]
+                st_chat = int(_qs.get("chat", ["0"])[0] or 0)
                 t0 = time.time()
                 try:
-                    reply = assistant_handle(0, q)
+                    reply = assistant_handle(st_chat, q)
                     out = {"ok": True, "ms": int((time.time() - t0) * 1000), "reply": reply[:200], "len": len(reply)}
                 except Exception as e:
                     out = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": str(e)[:300]}
