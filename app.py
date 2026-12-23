@@ -2583,7 +2583,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "stream-convs-1"
+BUILD = "turso-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -4080,7 +4080,8 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                             out = {"ok": True, "wrote": key, "len": len(qs["v"][0]), "turso": bool(getattr(db, "turso", None))}
                         else:
                             out = {"ok": True, "key": key, "value": db.get_setting(key),
-                                   "turso": bool(getattr(db, "turso", None)),
+                                   "build": BUILD,
+                    "turso": bool(getattr(db, "turso", None)),
                                    "sent": getattr(getattr(db, "mirror", None), "sent", 0),
                                    "failed": getattr(getattr(db, "mirror", None), "failed", 0)}
                 except Exception as e:
