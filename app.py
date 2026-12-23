@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-11"
+BUILD = "games-12"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3544,18 +3544,19 @@ def quran_request(text):
 
 
 def reciter_of(assistant, chat_id):
-    """آخر قارئ اختاره الشات، أو فاضي لو لسه مختارش."""
-    return assistant.db.get_setting("reciter:%s" % chat_id) or ""
+    """آخر قارئ اختاره الشات، أو فاضي لو لسه مختارش أو القيمة المحفوظة مش معروفة."""
+    v = assistant.db.get_setting("reciter:%s" % chat_id) or ""
+    return v if v in media.RECITERS else ""
 
 
 def surah_buttons(surah_no, current=""):
     rows = []
     row = []
-    for key in list(media.RECITERS)[:6]:
+    for key in list(media.RECITERS):
         mark = "▸ " if key == current else ""
-        row.append({"text": mark + media.RECITERS[key][1].split()[0],
+        row.append({"text": mark + media.RECITERS[key][1],
                     "callback_data": "qau|%d|%s" % (surah_no, key)})
-        if len(row) == 3:
+        if len(row) == 2:
             rows.append(row)
             row = []
     if row:
@@ -3577,7 +3578,7 @@ def handle_quran(tg, assistant, chat_id, query):
     n, name = cands[0]
     last = reciter_of(assistant, chat_id)
     if last:
-        head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
+        head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS.get(last, ("", "غير محدد"))[1])
     else:
         head = "سورة %s — أول مرة، تحب تسمعها بصوت مين؟" % name
     tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n, last))
@@ -4219,13 +4220,14 @@ def quran_request(text):
 def surah_buttons(surah_no):
     rows = []
     row = []
-    for key in list(media.RECITERS)[:6]:
-        row.append({"text": media.RECITERS[key][1].split()[0], "callback_data": "qau|%d|%s" % (surah_no, key)})
-        if len(row) == 3:
+    for key in list(media.RECITERS):
+        row.append({"text": media.RECITERS[key][1], "callback_data": "qau|%d|%s" % (surah_no, key)})
+        if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
+    rows.append([{"text": "🎲 عشوائي", "callback_data": "qau|%d|random" % surah_no}])
     rows.append([{"text": "📖 نص السورة", "callback_data": "qtx|%d" % surah_no}])
     return rows
 
@@ -4241,8 +4243,13 @@ def handle_quran(tg, assistant, chat_id, query):
         return
     n, name = cands[0]
     last = reciter_of(assistant, chat_id)
-    head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS[last][1])
-    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n))
+    if last not in media.RECITERS:
+        last = ""  # مفيش قارئ محفوظ سليم — منختارش واحد من عندنا
+    if last:
+        head = "سورة %s — اختار القارئ (آخر واحد اخترته: %s):" % (name, media.RECITERS.get(last, ("", "غير محدد"))[1])
+    else:
+        head = "سورة %s — اختار القارئ (أو «📖 نص السورة» لو عايز تقراها):" % name
+    tg.send_get_id(chat_id, md_to_html(head), html=True, keyboard=surah_buttons(n, last) if "current" in surah_buttons.__code__.co_varnames else surah_buttons(n))
 
 
 def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
