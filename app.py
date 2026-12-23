@@ -148,6 +148,13 @@ CREATE TABLE IF NOT EXISTS web_convs (
     title TEXT,
     updated TEXT
 );
+CREATE TABLE IF NOT EXISTS chats (
+    chat_id INTEGER PRIMARY KEY,
+    kind TEXT,
+    last_seen TEXT,
+    muted_updates INTEGER NOT NULL DEFAULT 0,
+    announced TEXT
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT
@@ -362,6 +369,35 @@ class Store:
                 self.db.commit()
                 return True
         return False
+
+    # ---------- المحادثات والإعلانات ----------
+    def touch_chat(self, chat_id, kind="private"):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO chats (chat_id, kind, last_seen) VALUES (?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET last_seen=excluded.last_seen, kind=excluded.kind",
+                (chat_id, kind, now_str()),
+            )
+            self.db.commit()
+
+    def chats_for_updates(self, version):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT chat_id FROM chats WHERE muted_updates=0 AND (announced IS NULL OR announced<>?) "
+                "ORDER BY last_seen DESC LIMIT 200",
+                (version,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_announced(self, chat_id, version):
+        with self.lock:
+            self.db.execute("UPDATE chats SET announced=? WHERE chat_id=?", (version, chat_id))
+            self.db.commit()
+
+    def set_muted(self, chat_id, muted=1):
+        with self.lock:
+            self.db.execute("UPDATE chats SET muted_updates=? WHERE chat_id=?", (1 if muted else 0, chat_id))
+            self.db.commit()
 
     def get_setting(self, key, default=None):
         with self.lock:
@@ -2405,6 +2441,10 @@ def handle_callback(tg, assistant, cq):
     )
     tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": ""})
     try:
+        if data == "upd|off":
+            assistant.db.set_muted(chat_id, 1)
+            tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
+            return
         if data.startswith("dl|"):
             mode = data.split("|", 1)[1]
             if mode == "p":
@@ -2444,6 +2484,50 @@ def handle_callback(tg, assistant, cq):
         traceback.print_exc()
         tg.send(chat_id, "الزرار مش شغال دلوقتي. جرّب /chats")
 
+
+
+# ---------------------------------------------------------------- إعلان النسخ
+VERSION = "2026.12.23.1"
+
+CHANGELOG = {
+    "2026.12.23.1": [
+        "الرد بقى ييجي حرف حرف وأنت شايفه بيتكتب",
+        "لينكات فيسبوك وتيك توك وإنستجرام ويوتيوب بتتنزّل، وتختار الجودة أو الصوت MP3",
+        "/new محادثة جديدة و/chats ترجع لأي محادثة قديمة",
+        "تحت كل رد زرارين: 🔄 تاني و✏️ عدّل",
+        "أمر /del يمسح أي رسالة بالرد عليها",
+    ],
+}
+
+
+def announcement_text():
+    lines = CHANGELOG.get(VERSION) or []
+    if not lines:
+        return ""
+    return "نسخة جديدة 🪄\n" + "\n".join("• " + line for line in lines)
+
+
+def announce_update(db, tg, assistant):
+    """بيعلن النسخة الجديدة مرة واحدة لكل شات، وبهدوء عشان حدود تليجرام."""
+    text = announcement_text()
+    if not text:
+        return 0
+    kb = [[{"text": "🔕 بلاش رسايل التحديثات", "callback_data": "upd|off"}]]
+    sent = 0
+    try:
+        for row in db.chats_for_updates(VERSION):
+            if sent >= 40:
+                break
+            chat_id = row["chat_id"]
+            if tg.send_get_id(chat_id, md_to_html(text), html=True, keyboard=kb):
+                db.set_announced(chat_id, VERSION)
+                sent += 1
+            time.sleep(1.2)
+        if sent:
+            print("ANNOUNCE version=%s chats=%d" % (VERSION, sent), flush=True)
+    except Exception:
+        traceback.print_exc()
+    return sent
 
 
 # ---------------------------------------------------------------- تنزيل الميديا
@@ -2832,7 +2916,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 try:
                     if qs.get("tok", [""])[0] != web_token:
                         out = {"ok": False, "error": "bad token"}
-                    elif assistant is None or not getattr(assistant, "owner_id", None):
+                    elif assistant is None or not (getattr(assistant, "owner_id", None) or qs.get("chat")):
                         out = {"ok": False, "error": "no owner yet"}
                     elif not url:
                         out = {"ok": False, "error": "no url"}
@@ -2844,7 +2928,8 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                             audio_only=(qual == "a"),
                         )
                         if res.get("ok"):
-                            sent = tg_holder["tg"].send_file(assistant.owner_id, res["path"], res["name"])
+                            target = getattr(assistant, "owner_id", None) or int(qs.get("chat", ["0"])[0])
+                            sent = tg_holder["tg"].send_file(target, res["path"], res["name"])
                             out = {
                                 "ok": bool(sent.get("ok")),
                                 "name": res.get("name"),
@@ -3122,19 +3207,7 @@ def main():
     threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
     print("self-ping on %s" % self_url, flush=True)
 
-    try:
-        if assistant.owner_id and db.get_setting("notified_build") != BUILD:
-            msg = (
-                "اتحدّثت 🪄\n"
-                "• الرد بيظهر وهو بيتكتب\n"
-                "• الأكواد بتتنسخ بضغطة\n"
-                "• /new محادثة جديدة و/chats كل محادثاتك\n"
-                "• تحت كل رد: 🔄 تاني و✏️ عدّل"
-            )
-            if tg.send_get_id(assistant.owner_id, md_to_html(msg), html=True):
-                db.set_setting("notified_build", BUILD)
-    except Exception:
-        traceback.print_exc()
+    threading.Thread(target=lambda: (time.sleep(15), announce_update(db, tg, assistant)), daemon=True).start()
 
     offset = 0
     while True:
@@ -3173,6 +3246,10 @@ def main():
                 db.set_setting("owner_id", chat_id)
                 print("اتقفل على الحساب %s" % chat_id)
             mem = chat_id if not is_group else -abs(int(user_id))
+            try:
+                db.touch_chat(chat_id, "group" if is_group else "private")
+            except Exception:
+                traceback.print_exc()
             assistant.scope_mem = mem
             assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
             try:
