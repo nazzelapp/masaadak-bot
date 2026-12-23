@@ -808,7 +808,7 @@ def _fmt(height):
     return "bv*+ba/b"
 
 
-def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB):
+def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB, name_hint=""):
     """بينزّل اللينك وبيرجع مسار الملف واسمه وحجمه."""
     os.makedirs(outdir, exist_ok=True)
     for f in os.listdir(outdir):
@@ -849,12 +849,14 @@ def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB):
     ext = os.path.splitext(path)[1] or ".mp4"
     title = ""
     try:
+        if name_hint:
+            raise RuntimeError("skip")
         code2, out2, err2, _ = _run(["-J", url], timeout=60)
         if code2 == 0 and out2.strip():
             title = json.loads(out2).get("title") or ""
     except Exception:
         pass
-    name = _clean_name(title) + ext
+    name = _clean_name(name_hint or title) + ext
     final = os.path.join(outdir, name)
     try:
         os.replace(path, final)
@@ -2751,11 +2753,12 @@ def quran_send_audio(tg, assistant, chat_id, mid, surah_no, reciter):
     name = media.QURAN_SURAHS[int(surah_no) - 1]
     tg.edit(chat_id, mid, "… بنزّل سورة %s بصوت %s" % (name, media.RECITERS[key][1]))
     t0 = time.time()
-    res = media.download(url, FILES_DIR)
+    hint = "سورة %s — %s" % (name, media.RECITERS[key][1])
+    res = media.download(url, FILES_DIR, name_hint=hint)
     if not res.get("ok"):
         tg.edit(chat_id, mid, res.get("error") or "التنزيل فشل.")
         return
-    sent = tg.send_file(chat_id, res["path"], "سورة %s — %s" % (name, media.RECITERS[key][1]))
+    sent = tg.send_file(chat_id, res["path"], hint)
     ms = int((time.time() - t0) * 1000)
     tg.edit(chat_id, mid, "تم ✅ سورة %s (%s) في %.1f ثانية" % (name, res.get("size"), ms / 1000.0))
     print("QURAN surah=%d reciter=%s ms=%d size=%s ok=%s" % (surah_no, key, ms, res.get("size"), sent.get("ok")), flush=True)
