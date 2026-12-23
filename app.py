@@ -2504,11 +2504,13 @@ class Model:
         """ترتيب المحاولات: السريع للرسائل القصيرة، والأقوى أول للرسائل الطويلة/الصعبة."""
         out = []
         fast_g = self.model_name or "gemini-3.5-flash-lite"
-        if hint == "short" and self.groq_key:
-            # الرسايل القصيرة: Groq الأول (أسرع في الإجمالي)، وجيميني احتياطي لو اتحدد أو رفض
-            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
+        # ترتيب السرعة: المزودين السريعين الأول (Groq ثم OpenRouter)، وجيميني آخر الطابور
         if hint == "long" and self.strong_name:
             out.append(("gemini", self.strong_name))
+        if self.groq_key:
+            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
+        if self.openrouter_key:
+            out.append(("openrouter", self.openrouter_model or OPENROUTER_FALLBACKS[0]))
         out.append(("gemini", fast_g))
         if self.groq_key:
             out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
@@ -3465,7 +3467,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "warm-1"
+BUILD = "ladder-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
