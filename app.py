@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-2"
+BUILD = "games-3"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3650,7 +3650,8 @@ def g_open(tg, assistant, chat_id, game, user_id, name):
     with GLOCK:
         GSTATE[chat_id] = st
     kb = [[{"text": "🙋 انضم", "callback_data": "gm|join"}, {"text": "▶️ ابدأ", "callback_data": "gm|begin"}]]
-    mid = tg.send_get_id(chat_id, md_to_html("🎮 %s\n%s\n\nعندك %d ثانية تنضم." % (games.GAMES[game]["name"], g_rules(game), JOIN_SECS)), html=True, keyboard=kb)
+    solo = "\n\n(انت لوحدك هنا — الألعاب بتبقى أمتع في جروب فيه ناس، بس تقدر تلعب عادي.)" if int(chat_id) > 0 else ""
+    mid = tg.send_get_id(chat_id, md_to_html("🎮 %s\n%s\n\nعندك %d ثانية تنضم.%s" % (games.GAMES[game]["name"], g_rules(game), JOIN_SECS, solo)), html=True, keyboard=kb)
     st["msg"] = mid
     threading.Thread(target=g_watch_join, args=(tg, chat_id), daemon=True).start()
 
@@ -4781,6 +4782,37 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     "app_size": os.path.getsize(os.path.abspath(__file__)) if os.path.exists(os.path.abspath(__file__)) else 0,
                     "has_menus": "def menu_root" in open(os.path.abspath(__file__), encoding="utf-8", errors="ignore").read(),
                 }
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/cmds"):
+                import urllib.parse as _up2
+
+                qs = _up2.parse_qs(_up2.urlparse(self.path).query)
+                out = {"ok": False}
+                if qs.get("tok", [""])[0] != web_token:
+                    out = {"ok": False, "error": "bad token"}
+                else:
+                    def _list(scope):
+                        r = assistant.tg.call("getMyCommands", {"scope": {"type": scope}}) or {}
+                        return [c.get("command") for c in (r.get("result") or [])]
+
+                    before_p = _list("all_private_chats")
+                    before_g = _list("all_group_chats")
+                    fixed = False
+                    if "games" not in before_p or "games" not in before_g:
+                        setup_commands(assistant.tg)
+                        fixed = True
+                        before_p = _list("all_private_chats")
+                        before_g = _list("all_group_chats")
+                    out = {"ok": True, "build": BUILD, "repaired": fixed,
+                           "private": before_p, "group": before_g,
+                           "has_games": "games" in before_p and "games" in before_g,
+                           "count": len(before_p)}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
