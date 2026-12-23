@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-14"
+BUILD = "release-1"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3161,6 +3161,25 @@ def handle_callback(tg, assistant, cq):
     )
     tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": ""})
     try:
+        if data.startswith("rel|"):
+            parts = data.split("|")
+            what = parts[1] if len(parts) > 1 else ""
+            ver = parts[2] if len(parts) > 2 else ""
+            if what == "show":
+                lines = CHANGELOG.get(ver) or []
+                if not lines:
+                    tg.send(chat_id, "التحديث ده مش معروف عندي — اكتب /help وأنا أوريك اللي شغال.")
+                else:
+                    body = "اللي اتغير في نسخة %s:\n" % ver + "\n".join("• " + x for x in lines)
+                    feat = RELEASE_FEATURE.get(ver)
+                    kb = [[{"text": feat[1], "callback_data": "rel|go|%s|%s" % (ver, feat[0])}]] if feat else []
+                    tg.send_get_id(chat_id, md_to_html(body), html=True, keyboard=kb or None)
+            elif what == "go" and len(parts) > 3:
+                if ver not in CHANGELOG:
+                    tg.send(chat_id, "النسخة دي قديمة — افتح /help وأنا أوريك اللي شغال دلوقتي.")
+                else:
+                    open_feature(tg, assistant, chat_id, parts[3])
+            return
         if data == "upd|off":
             assistant.db.set_muted(chat_id, 1)
             tg.send(chat_id, "تمام، مش هبعتلك رسايل تحديثات تاني 🫡")
@@ -3346,7 +3365,7 @@ def handle_callback(tg, assistant, cq):
 
 
 # ---------------------------------------------------------------- إعلان النسخ
-VERSION = "2026.12.23.1"
+VERSION = "2026.12.23.2"
 
 CHANGELOG = {
     "2026.12.23.1": [
@@ -3356,7 +3375,43 @@ CHANGELOG = {
         "تحت كل رد زرارين: 🔄 تاني و✏️ عدّل",
         "أمر /del يمسح أي رسالة بالرد عليها",
     ],
+    "2026.12.23.2": [
+        "ألعاب في الجروب: خمن الكلمة، صح أم غلط، ألغاز — ٥ جولات بمؤقت، وأول واحد يجيب صح بياخد نقط",
+        "نقط ومستويات وترتيب لكل جروب، وزر «⛔ اقفل اللعبة» في أي وقت (اللي بدأها أو المسؤول)",
+        "البوت بقى يفهم «سوره يس» و«هاتلى سوره يس» و«عايز اسمع سوره الكهف» — بالغلطات كمان",
+        "«قرآن» لوحدها بتفتح شاشة السور، و«هات» لوحدها بتسألك عايز إيه",
+        "أسماء القراء بقت كاملة، وزر «📖 نص السورة» لو عايز تقرا بدل ما تسمع",
+    ],
 }
+
+# الميزة اللي بتتفتح من زرار الإعلان، لكل نسخة
+RELEASE_FEATURE = {
+    "2026.12.23.2": ("games", "🎮 العب دلوقتي"),
+}
+
+
+def release_keyboard(ver):
+    """أزرار الإعلان: النسخة نفسها في الكولباك، مش جلسة بتخلص."""
+    rows = [[{"text": "🆕 شوف الجديد", "callback_data": "rel|show|%s" % ver}]]
+    feat = RELEASE_FEATURE.get(ver)
+    if feat:
+        rows.append([{"text": feat[1], "callback_data": "rel|go|%s|%s" % (ver, feat[0])}])
+    rows.append([{"text": "🔕 وقّف الرسايل دي", "callback_data": "upd|off"}])
+    return rows
+
+
+def open_feature(tg, assistant, chat_id, feat):
+    """يفتح الميزة اللي الإعلان بيتكلم عنها على طول."""
+    if feat == "games":
+        tg.send_get_id(chat_id, "🎮 اختار لعبة:", keyboard=g_menu(chat_id))
+    elif feat == "dl":
+        tg.send_get_id(chat_id, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
+    elif feat == "quran":
+        quran_screen(tg, chat_id)
+    elif feat == "mem":
+        tg.send(chat_id, assistant.command(chat_id, "/memory") or "لسه فاضي.")
+    else:
+        tg.send_get_id(chat_id, "القائمة:", keyboard=menu_root(is_admin(assistant, chat_id, chat_id)))
 
 
 def announcement_text():
@@ -3371,7 +3426,7 @@ def announce_update(db, tg, assistant):
     text = announcement_text()
     if not text:
         return 0
-    kb = [[{"text": "🔕 بلاش رسايل التحديثات", "callback_data": "upd|off"}]]
+    kb = release_keyboard(VERSION)
     sent = 0
     try:
         for row in db.chats_for_updates(VERSION):
