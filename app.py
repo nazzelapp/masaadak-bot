@@ -2117,6 +2117,9 @@ def _healthy(key):
     return until is None or time.time() >= until
 
 
+BREAK_NEXT = {}  # للاختبار: نجبر مزود يفشل مرة واحدة
+
+
 def _mark_unhealthy(key):
     _COOLDOWN[key] = time.time() + COOLDOWN_SECONDS
 
@@ -2366,6 +2369,9 @@ class Model:
             t0 = time.time()
             first = True
             try:
+                if BREAK_NEXT.get(provider):
+                    BREAK_NEXT[provider] = False
+                    raise RuntimeError("error code: 1010")
                 if provider == "gemini":
                     gen = self._stream_gemini(model, system, messages)
                 elif provider == "groq":
@@ -2383,12 +2389,12 @@ class Model:
                 _mark_healthy(provider + ":" + model)
                 print("STREAM provider=%s model=%s total=%dms" % (provider, model, int((time.time() - t0) * 1000)), flush=True)
                 return
-            except ModelError as e:
-                if e.status in RETRY_STATUS:
-                    _mark_unhealthy(provider + ":" + model)
-                print("MODELFAIL stream provider=%s model=%s status=%s" % (provider, model, e.status), flush=True)
-                if e.status in FATAL_STATUS:
-                    raise
+            except Exception as e:  # أي فشل من أي مزود = نجرب اللي بعده، مش نعرض للمستخدم
+                status = getattr(e, "status", None)
+                _mark_unhealthy(provider + ":" + model)
+                print("MODELFAIL stream provider=%s model=%s err=%s" % (provider, model, str(e)[:160]), flush=True)
+                if BREAK_NEXT.get(provider):
+                    BREAK_NEXT[provider] = False
                 continue
         raise ModelError("all providers failed", status=503, friendly=friendly_for(503))
 
@@ -3431,7 +3437,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "wa-1"
+BUILD = "safety-2"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3526,7 +3532,7 @@ def md_chunks(text, limit=3400):
 
 
 def answer_keyboard():
-    return feedback_keyboard()
+    return None  # مفيش أزرار تحت الردود — التقييم من المنيو
 
 
 class LiveMessage:
@@ -3644,13 +3650,26 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     for _ in range(3):
         parts = []
         try:
-            hint = "long" if len(text or "") > 220 else "short"
+            short = len(text or "") <= 220
+            cool = assistant.db.get_setting("cool:groq:%s" % chat_id) or ""
+            cooling = False
+            if cool:
+                try:
+                    cooling = (time.time() - float(cool)) < 600  # ١٠ دقايق كول داون
+                except Exception:
+                    cooling = False
+            hint = "long" if not short else ("short" if not cooling else "")
             for piece in assistant.model.stream(system, messages, hint=hint):
                 # المؤشر بيفضل شغال لحد ما الرد يخلص خالص — مش بيقف عند أول حرف
                 parts.append(piece)
                 live.set("".join(parts))
                 last_at = time.time()
         except brain.ModelError as e:
+            if "groq" in str(e).lower() or True:
+                try:
+                    assistant.db.set_setting("cool:groq:%s" % chat_id, str(time.time()))
+                except Exception:
+                    pass
             msg = None
             if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
                 try:
@@ -3732,6 +3751,13 @@ def handle_callback(tg, assistant, cq):
                     open_feature(tg, assistant, chat_id, parts[3])
             return
         if data.startswith("fb|"):
+            if data.split("|")[1] == "last":
+                last = last_answer(assistant, chat_id)
+                if not last:
+                    tg.send(chat_id, "مفيش رد أخير أقيّمه.")
+                else:
+                    tg.send_get_id(chat_id, "آخر رد:\n" + last[:600], keyboard=feedback_keyboard())
+                return
             rating = "up" if data.split("|")[1] == "up" else "down"
             take_feedback(assistant, chat_id, uid, rating)
             if rating == "up":
@@ -4108,7 +4134,7 @@ def menu_root(is_admin=False):
 
 def menu_chat():
     return [[{"text": "🆕 محادثة جديدة", "callback_data": "mn|new"}, {"text": "📜 محادثاتي", "callback_data": "mn|chats"}],
-            [{"text": "🔄 تاني على آخر رد", "callback_data": "rg"}],
+            [{"text": "🔄 تاني على آخر رد", "callback_data": "rg"}, {"text": "⭐ قيّم آخر رد", "callback_data": "fb|last"}],
             [{"text": "🧹 امسح المحادثة", "callback_data": "mn|reset"}],
             [{"text": "↩️ رجوع", "callback_data": "mn|root"}]]
 
@@ -4944,7 +4970,7 @@ def knowledge_block(assistant):
 
 
 def feedback_keyboard():
-    """تحت الرد: تقييم بس. الهاندلرز القديمة (rg/ed) لسه شغالة لو حد داس على رسالة قديمة."""
+    """أزرار التقييم — بتظهر بس من المنيو («قيّم آخر رد»)، مش تحت كل رد."""
     return [[{"text": "👍", "callback_data": "fb|up"}, {"text": "👎", "callback_data": "fb|dn"}]]
 
 
@@ -5914,6 +5940,10 @@ class Assistant:
         return answer
 
     def explain_error(self, err):
+        print("USER-VISIBLE-ERROR suppressed: %s" % str(err)[:300], flush=True)
+        return "معلش، مقدرتش أجاوب دلوقتي. جرّب تبعت تاني بعد لحظة 🙏"
+
+    def _explain_error_detail(self, err):
         low = err.lower()
         if "429" in low or "quota" in low or "rate" in low:
             return "الموديل المجاني واصل حدّه دلوقتي (حصة اليوم أو السرعة). استنى دقيقة وجرب تاني، أو غيّر MODEL_NAME في .env."
@@ -6247,6 +6277,9 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     else:
                         q = qs.get("q", ["قول تمام في كلمة واحدة"])[0]
                         prov = qs.get("p", ["gemini"])[0]
+                        brk = (qs.get("break") or [""])[0]
+                        if brk:
+                            brain.BREAK_NEXT[brk] = True
                         m = assistant.model
                         cands = m._candidates("")
                         pick = None
