@@ -6,7 +6,7 @@
 # الملفات بقت ملف واحد: الأسماء دي بتشاور على نفس الموديول عشان الكود القديم يشتغل زي ما هو
 import sys as _sys
 _self = _sys.modules[__name__]
-brain = memory_brain = net = store = games = games2 = tools_impl = webui = media = _self
+brain = memory_brain = net = store = games = games2 = whatsapp = tools_impl = webui = media = _self
 
 
 # ======================================================================
@@ -1270,6 +1270,158 @@ def badge_label(key):
 
 def content_counts():
     return {"cards": len(SPICY_CARDS), "cases": len(MYSTERY_CASES), "daily": len(DAILY_QUESTIONS)}
+
+# ======================================================================
+# من الملف: whatsapp.py
+# ======================================================================
+"""قناة واتساب الرسمية (Cloud API): استقبال الويبهوك وإرسال نص/صوت/صورة. من غير أي مكتبة غير رسمية."""
+import json
+import os
+
+
+GRAPH = "graph.facebook.com"
+API_VER = "v21.0"
+
+
+def _cfg():
+    return {
+        "token": (os.environ.get("WA_TOKEN") or "").strip(),
+        "phone_id": (os.environ.get("WA_PHONE_ID") or "").strip(),
+        "verify": (os.environ.get("WA_VERIFY_TOKEN") or "").strip(),
+        "enabled": bool((os.environ.get("WA_TOKEN") or "").strip() and (os.environ.get("WA_PHONE_ID") or "").strip()),
+    }
+
+
+def enabled():
+    return _cfg()["enabled"]
+
+
+def verify_token():
+    return _cfg()["verify"]
+
+
+def _post(path, payload):
+    c = _cfg()
+    if not c["enabled"]:
+        return {"ok": False, "error": "whatsapp not configured"}
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Authorization": "Bearer " + c["token"], "Content-Type": "application/json"}
+    try:
+        status, raw, _ = net.post(GRAPH, path, body, headers, timeout=45)
+        data = json.loads(raw.decode("utf-8") or "{}")
+        return {"ok": 200 <= status < 300, "status": status, "data": data}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+
+
+def send_text(to, text):
+    c = _cfg()
+    return _post("/%s/%s/messages" % (API_VER, c["phone_id"]), {
+        "messaging_product": "whatsapp", "to": to, "type": "text",
+        "text": {"preview_url": True, "body": (text or "")[:4000]},
+    })
+
+
+def send_media(to, kind, link, caption=""):
+    """kind: image | audio | document | video — بيرسل لينك مباشر (Media API بيقبل URLs)."""
+    c = _cfg()
+    obj = {"link": link}
+    if caption and kind != "audio":
+        obj["caption"] = caption[:900]
+    return _post("/%s/%s/messages" % (API_VER, c["phone_id"]), {
+        "messaging_product": "whatsapp", "to": to, "type": kind, kind: obj,
+    })
+
+
+def mark_read(message_id):
+    c = _cfg()
+    return _post("/%s/%s/messages" % (API_VER, c["phone_id"]), {
+        "messaging_product": "whatsapp", "status": "read", "message_id": message_id,
+    })
+
+
+def parse_webhook(payload):
+    """بيطلع الرسايل النصية/الصوتية من بايلود الويبهوك. بيرجع list of dicts."""
+    out = []
+    try:
+        for entry in (payload or {}).get("entry") or []:
+            for change in entry.get("changes") or []:
+                value = change.get("value") or {}
+                for m in value.get("messages") or []:
+                    kind = m.get("type")
+                    item = {"from": m.get("from"), "id": m.get("id"), "type": kind, "ts": m.get("timestamp")}
+                    if kind == "text":
+                        item["text"] = ((m.get("text") or {}).get("body") or "").strip()
+                    elif kind in ("audio", "voice"):
+                        item["media_id"] = (m.get(kind) or {}).get("id")
+                        item["text"] = ""
+                    elif kind == "image":
+                        item["media_id"] = (m.get("image") or {}).get("id")
+                        item["caption"] = (m.get("image") or {}).get("caption") or ""
+                        item["text"] = item["caption"]
+                    else:
+                        item["text"] = ""
+                    if item.get("from") and (item.get("text") or item.get("media_id")):
+                        out.append(item)
+    except Exception:
+        return out
+    return out
+
+
+def chat_key(wa_number):
+    """مفتاح المحادثة في نفس الستور: رقم واتساب كأرقام، سالب للجروبات."""
+    digits = "".join(ch for ch in str(wa_number or "") if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+class WATransport:
+    """نفس واجهة تليجرام اللي المعالج بيستخدمها، فوق Cloud API — عشان نفس المنطق يخدم القناتين."""
+
+    def __init__(self, to):
+        self.to = str(to)
+        self.sent = []
+
+    # --- الواجهة اللي handle_message/LiveMessage بيستخدموها ---
+    def send(self, chat_id, text, html=False):
+        r = send_text(self.to, text)
+        self.sent.append(text)
+        return bool(r.get("ok"))
+
+    def send_get_id(self, chat_id, text, html=False, keyboard=None):
+        r = send_text(self.to, text)
+        self.sent.append(text)
+        mid = ((r.get("data") or {}).get("messages") or [{}])[0].get("id") if r.get("ok") else None
+        return mid
+
+    def edit(self, chat_id, message_id, text, html=False, keyboard=None):
+        """واتساب مابيسمحش بتعديل رسالة من البوت — بنبعت بس لو النص كبر بفرق واضح."""
+        last = getattr(self, "_last", "")
+        if text and len(text) - len(last) >= 120:
+            self._last = text
+            return self.send(chat_id, text)
+        return False
+
+    def call(self, method, params=None, timeout=70, files=None):
+        p = params or {}
+        if method == "sendMessage":
+            return {"ok": self.send(self.to, p.get("text") or "")}
+        if method == "sendChatAction":
+            return {"ok": True, "result": True}  # واتساب مفيش فيه مؤشر كتابة للبوت
+        if method == "answerCallbackQuery":
+            return {"ok": True, "result": True}
+        if method == "sendAudio":
+            r = send_media(self.to, "audio", p.get("audio") or p.get("document") or "")
+            return {"ok": bool(r.get("ok"))}
+        if method == "sendPhoto":
+            r = send_media(self.to, "image", p.get("photo") or "", p.get("caption") or "")
+            return {"ok": bool(r.get("ok"))}
+        if method == "sendDocument":
+            r = send_media(self.to, "document", p.get("document") or "", p.get("caption") or "")
+            return {"ok": bool(r.get("ok"))}
+        if method == "sendVideo":
+            r = send_media(self.to, "video", p.get("video") or "", p.get("caption") or "")
+            return {"ok": bool(r.get("ok"))}
+        return {"ok": False, "error": "unsupported on whatsapp: %s" % method}
 
 # ======================================================================
 # من الملف: tools_impl.py
@@ -3279,7 +3431,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "fast-5"
+BUILD = "wa-1"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -5886,12 +6038,63 @@ def start_health_server(db, me, assistant_handle, assistant=None):
         def do_POST(self):
             if self._web():
                 return
+            if self.path.startswith("/whatsapp"):
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw_body = self.rfile.read(length) if length else b"{}"
+                    payload = json.loads(raw_body.decode("utf-8") or "{}")
+                except Exception as e:
+                    print("WA-BAD-PAYLOAD %s" % str(e)[:120], flush=True)
+                    payload = {}
+                msgs = whatsapp.parse_webhook(payload)
+                print("WA-IN n=%d" % len(msgs), flush=True)
+                for item in msgs:
+                    frm = item.get("from")
+                    text = item.get("text") or ""
+                    if not frm:
+                        continue
+                    if not text:
+                        continue  # الصوت/الصورة محتاجين تحميل من Media API — الخطوة الجاية
+                    chat_key = whatsapp.chat_key(frm)
+                    transport = whatsapp.WATransport(frm)
+                    threading.Thread(
+                        target=lambda k=chat_key, t=text, tr=transport: handle_message(tr, assistant, k, t, None),
+                        daemon=True,
+                    ).start()
+                out = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self):
             if self._web():
+                return
+            if self.path.startswith("/whatsapp"):
+                import urllib.parse as _upw
+
+                qs = _upw.parse_qs(_upw.urlparse(self.path).query)
+                mode = (qs.get("hub.mode") or [""])[0]
+                token = (qs.get("hub.verify_token") or [""])[0]
+                challenge = (qs.get("hub.challenge") or [""])[0]
+                want = whatsapp.verify_token()
+                if mode == "subscribe" and want and token == want:
+                    print("WA-VERIFY ok", flush=True)
+                    out = challenge.encode("utf-8")
+                    self.send_response(200)
+                else:
+                    print("WA-VERIFY fail mode=%s tok=%s" % (mode, bool(token)), flush=True)
+                    out = b"forbidden"
+                    self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
                 return
             if self.path.startswith("/whoami"):
                 out = {
