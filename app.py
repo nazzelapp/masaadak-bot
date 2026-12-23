@@ -2614,7 +2614,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "menus-2"
+BUILD = "menus-3"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3115,8 +3115,10 @@ def setup_commands(tg):
     cmds = [{"command": c, "description": d} for c, d in COMMANDS]
     for scope in ("all_private_chats", "all_group_chats"):
         tg.call("setMyCommands", {"commands": cmds, "scope": {"type": scope}})
-    tg.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
-                              "scope": {"type": "chat", "chat_id": getattr(tg, "admin_chat", 0) or 0}})
+    admin_chat = getattr(tg, "admin_chat", 0) or 0
+    if admin_chat:
+        tg.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
+                                  "scope": {"type": "chat", "chat_id": admin_chat}})
     tg.call("setChatMenuButton", {"menu_button": {"type": "commands"}})
 
 
@@ -4705,6 +4707,16 @@ def main():
                 db.set_setting("owner_id", chat_id)
                 print("اتقفل على الحساب %s" % chat_id)
             mem = chat_id if not is_group else -abs(int(user_id))
+            if assistant.owner_id and not getattr(assistant, "_admin_cmds_done", False):
+                try:
+                    tg.call("setMyCommands", {
+                        "commands": [{"command": c, "description": d} for c, d in ADMIN_COMMANDS],
+                        "scope": {"type": "chat", "chat_id": assistant.owner_id},
+                    })
+                    assistant._admin_cmds_done = True
+                    print("ADMIN-CMDS set for %s" % assistant.owner_id, flush=True)
+                except Exception:
+                    traceback.print_exc()
             try:
                 db.touch_chat(chat_id, "group" if is_group else "private")
             except Exception:
