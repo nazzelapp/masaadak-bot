@@ -2318,6 +2318,8 @@ class Model:
         """ترتيب المحاولات: السريع للرسائل القصيرة، والأقوى أول للرسائل الطويلة/الصعبة."""
         out = []
         fast_g = self.model_name or "gemini-3.5-flash-lite"
+        if hint == "short" and self.groq_key:
+            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))  # الرسايل القصيرة: الأسرع الأول
         if hint == "long" and self.strong_name:
             out.append(("gemini", self.strong_name))
         out.append(("gemini", fast_g))
@@ -3276,7 +3278,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "fast-2"
+BUILD = "fast-3"
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3489,7 +3491,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     for _ in range(3):
         parts = []
         try:
-            hint = "long" if len(text or "") > 220 else ""
+            hint = "long" if len(text or "") > 220 else "short"
             for piece in assistant.model.stream(system, messages, hint=hint):
                 # المؤشر بيفضل شغال لحد ما الرد يخلص خالص — مش بيقف عند أول حرف
                 parts.append(piece)
@@ -6021,6 +6023,47 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         r = assistant.tg.call("sendChatAction", {"chat_id": chat, "action": "typing"})
                         print("TYPING chat=%s ok=%s err=%s (probe)" % (chat, bool((r or {}).get("ok")), "" if (r or {}).get("ok") else str(r)[:120]), flush=True)
                         out = {"ok": True, "chat": chat, "telegram": r}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/modelprobe"):
+                import urllib.parse as _up6
+
+                qs = _up6.parse_qs(_up6.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", ["قول تمام في كلمة واحدة"])[0]
+                        prov = qs.get("p", ["gemini"])[0]
+                        m = assistant.model
+                        cands = m._candidates("short" if prov == "groq" else "long")
+                        pick = None
+                        for pr, mo in cands:
+                            if pr == prov:
+                                pick = (pr, mo)
+                                break
+                        if not pick:
+                            out = {"ok": False, "error": "provider not in ladder", "providers": [c[0] for c in cands]}
+                        else:
+                            t0 = time.time()
+                            first = None
+                            total = ""
+                            for piece in m.stream("أجب بإيجاز.", [{"role": "user", "content": q}], hint="short" if prov == "groq" else "long"):
+                                if first is None:
+                                    first = int((time.time() - t0) * 1000)
+                                total += piece
+                                if len(total) > 400:
+                                    break
+                            out = {"ok": True, "provider": pick[0], "model": pick[1],
+                                   "first_ms": first, "total_ms": int((time.time() - t0) * 1000), "len": len(total)}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
