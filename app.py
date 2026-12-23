@@ -1219,6 +1219,44 @@ class Model:
                 continue
         raise ModelError("all providers failed", status=503, friendly=friendly_for(503))
 
+
+    # ---- الرؤية: صورة + كلام ----
+    def vision(self, system, messages, image_b64, mime="image/jpeg", ask=""):
+        """بيقرا صورة. Gemini هو اللي عنده رؤية في الطبقة المجانية، فبنروح له مباشرة."""
+        last = None
+        for model in self._gemini_candidates():
+            if not _healthy("gemini:" + model):
+                continue
+            try:
+                url = GEMINI_URL + "/models/" + model + ":generateContent?key=" + self.api_key
+                contents = []
+                for m in (messages or [])[-6:]:
+                    role = "model" if m.get("role") == "assistant" else "user"
+                    contents.append({"role": role, "parts": [{"text": m.get("content") or ""}]})
+                parts = [{"text": ask or "شوف الصورة دي وقولي فيها إيه بالتفصيل."},
+                         {"inline_data": {"mime_type": mime, "data": image_b64}}]
+                contents.append({"role": "user", "parts": parts})
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 800},
+                }
+                data = _post(url, payload, {"Content-Type": "application/json"}, timeout=90)
+                out = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"]).strip()
+                if out:
+                    _mark_healthy("gemini:" + model)
+                    return out
+                last = ModelError("رد فاضي من الموديل")
+            except ModelError as e:
+                last = e
+                if e.status in RETRY_STATUS:
+                    _mark_unhealthy("gemini:" + model)
+                continue
+            except Exception as e:
+                last = ModelError("رد غير متوقع: %s" % str(e)[:200])
+                continue
+        raise last or ModelError("all providers failed", status=503, friendly=friendly_for(503))
+
     # ---- التوجيه ----
     def _one(self, model, system, messages):
         if self.provider == "groq":
@@ -1927,6 +1965,7 @@ def handle(handler, assistant, token):
 بوت تليجرام عربي: بيرد بموديل مجاني، بيفتكر، وبينفّذ أدوات (بحث، تحميل ملف، تذكير).
 التشغيل:  python bot.py      الإعدادات في ملف .env جنبه.
 """
+import base64
 import datetime
 import http.server
 import json
@@ -2530,6 +2569,103 @@ def announce_update(db, tg, assistant):
     return sent
 
 
+
+# ---------------------------------------------------------------- الصور
+IMAGE_MAX = 4 * 1024 * 1024  # 4 ميجا كفاية لسكرين شوت وصورة موبايل
+
+
+def pick_image(msg):
+    """أكبر نسخة من الصورة، أو ملف صورة اتبعت كـdocument."""
+    photos = msg.get("photo") or []
+    if photos:
+        best = max(photos, key=lambda p: (p.get("file_size") or 0) * 1 + (p.get("width") or 0) * 1000)
+        return best.get("file_id"), "image/jpeg", best.get("file_size") or 0
+    doc = msg.get("document") or {}
+    mime = (doc.get("mime_type") or "").lower()
+    if mime.startswith("image/"):
+        return doc.get("file_id"), mime, doc.get("file_size") or 0
+    return None, None, 0
+
+
+def refers_to_image(text):
+    t = (text or "").strip()
+    if not t:
+        return False
+    keys = ("صورة", "صوره", "الشاشة", "سكرين", "سكرين شوت", "مكتوب", "الصور", "الصورة دي",
+            "فيها إيه", "فيها ايه", "اللي فوق", "اللي تحت", "الرسم", "الشكل", "اللقطة")
+    return any(k in t for k in keys)
+
+
+def handle_image(tg, assistant, chat_id, msg, caption=""):
+    """صورة -> تحليل. بترجع True لو اتعاملنا معاها."""
+    fid, mime, size = pick_image(msg)
+    if not fid:
+        return False
+    if size and size > IMAGE_MAX:
+        tg.send(chat_id, "الصورة كبيرة أوي عليّا 🙏 ابعتلي نسخة أصغر (أقل من ٤ ميجا).")
+        return True
+    mid = tg.send_get_id(chat_id, "… بص في الصورة")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للصورة، ابعتها تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=60)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
+        return True
+    assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_message(mem, "user", "[صورة] " + (caption or "").strip())
+    try:
+        answer = assistant.model.vision(
+            assistant.system_prompt(mem),
+            assistant.db.history(mem, 6)[:-1],
+            base64.b64encode(body).decode(),
+            mime or "image/jpeg",
+            caption or "",
+        )
+    except Exception as e:
+        traceback.print_exc()
+        answer = getattr(e, "friendly", None) or "مش قادر أقرا الصورة دلوقتي. جرّب تاني بعد شوية."
+        tg.edit(chat_id, mid, answer)
+        return True
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.edit(chat_id, mid, md_to_html(answer), html=True, keyboard=answer_keyboard())
+    print("IMAGE chat=%s bytes=%d answer=%d" % (chat_id, len(body), len(answer)), flush=True)
+    return True
+
+
+def ask_about_last_image(tg, assistant, chat_id, text):
+    """سؤال بعد صورة: بنبعت نفس الصورة تاني مع السؤال."""
+    item = getattr(assistant, "last_image", {}).get(chat_id)
+    if not item:
+        return False
+    body, mime, ts = item
+    if time.time() - ts > 900:
+        assistant.last_image.pop(chat_id, None)
+        return False
+    if not refers_to_image(text):
+        return False
+    mem = assistant.mem_for(chat_id)
+    assistant.db.add_message(mem, "user", text)
+    mid = tg.send_get_id(chat_id, "… بشوف الصورة تاني")
+    try:
+        answer = assistant.model.vision(
+            assistant.system_prompt(mem), assistant.db.history(mem, 6)[:-1],
+            base64.b64encode(body).decode(), mime, text,
+        )
+    except Exception as e:
+        answer = getattr(e, "friendly", None) or "مش قادر أقرا الصورة دلوقتي."
+        tg.edit(chat_id, mid, answer)
+        return True
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.edit(chat_id, mid, md_to_html(answer), html=True, keyboard=answer_keyboard())
+    return True
+
+
 # ---------------------------------------------------------------- تنزيل الميديا
 def fmt_dur(sec):
     try:
@@ -2607,6 +2743,7 @@ class Assistant:
             env.get("GROQ_API_KEY", ""),
             env.get("GROQ_MODEL", ""),
         )
+        self.last_image = {}
         self.owner_id = int(env["OWNER_ID"]) if env.get("OWNER_ID") else None
         if self.owner_id is None:
             saved = self.db.get_setting("owner_id")
@@ -2906,6 +3043,42 @@ def start_health_server(db, me, assistant_handle, assistant=None):
         def do_GET(self):
             if self._web():
                 return
+            if self.path.startswith("/imgtest"):
+                import urllib.parse as _up
+
+                qs = _up.parse_qs(_up.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        url = qs.get("url", [""])[0]
+                        chat = int(qs.get("chat", ["0"])[0] or 0) or getattr(assistant, "owner_id", 0)
+                        if not url or not chat:
+                            out = {"ok": False, "error": "need url and chat"}
+                        else:
+                            rest = url.split("://", 1)[-1]
+                            host, _, path = rest.partition("/")
+                            _, body, _ = net.get(host, "/" + path, {"User-Agent": "masaadak/1.0"}, timeout=60)
+                            ans = assistant.model.vision(
+                                assistant.system_prompt(chat),
+                                [],
+                                base64.b64encode(body).decode(),
+                                qs.get("mime", ["image/jpeg"])[0],
+                                qs.get("ask", [""])[0],
+                            )
+                            sent = tg_holder["tg"].send_get_id(chat, md_to_html(ans), html=True)
+                            out = {"ok": bool(sent), "bytes": len(body), "answer": ans[:300]}
+                except Exception as e:
+                    traceback.print_exc()
+                    out = {"ok": False, "error": str(e)[:250]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/dl"):
                 import urllib.parse as _up
 
@@ -3139,6 +3312,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         stop_typing = threading.Event()
         threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
         try:
+            if ask_about_last_image(tg, assistant, chat_id, text):
+                return
             murl = media.media_link_in(text)
             if murl:
                 handle_media(tg, assistant, chat_id, murl)
@@ -3234,7 +3409,15 @@ def main():
             if not chat_id:
                 continue
             if not text:
-                if msg.get("document") or msg.get("photo") or msg.get("voice") or msg.get("audio"):
+                cap = msg.get("caption") or ""
+                try:
+                    if handle_image(tg, assistant, chat_id, msg, cap):
+                        continue
+                except Exception:
+                    traceback.print_exc()
+                    tg.send(chat_id, "حصل خطأ وأنا بقرا الصورة. جرّب تاني.")
+                    continue
+                if msg.get("document") or msg.get("voice") or msg.get("audio"):
                     tg.send(chat_id, "وصلني الملف 🧩 بس لسه مش بقدر أقرا الملفات — جاي في التحديث اللي بعده.")
                 continue
             # صاحب البوت: أول حساب يكلمه في الخاص. في الجروبات كل واحد ليه ذاكرته.
