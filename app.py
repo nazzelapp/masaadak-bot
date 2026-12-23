@@ -2901,7 +2901,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "games-6"
+BUILD = "games-8"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -3185,6 +3185,8 @@ def handle_callback(tg, assistant, cq):
                     g_begin(tg, chat_id)
             elif what == "ans" and len(parts) > 2:
                 g_answer(tg, assistant, chat_id, uid, nm, parts[2])
+            elif what == "end":
+                g_end(tg, assistant, chat_id, uid, nm)
             elif what == "top":
                 g_top(tg, assistant, chat_id)
             elif what == "cfg":
@@ -3203,6 +3205,15 @@ def handle_callback(tg, assistant, cq):
                     nxt = {20: 30, 30: 45, 45: 20}.get(int(cfg["answer_secs"]), 30)
                     assistant.db.set_g_setting(chat_id, "answer_secs", nxt)
                 g_cfg_screen(tg, assistant, chat_id)
+            return
+        if data.startswith("qs|"):
+            try:
+                no = int(data.split("|", 1)[1])
+            except Exception:
+                no = 0
+            if no:
+                kb = surah_buttons(no)
+                tg.edit(chat_id, mid, "اختار القارئ لسورة %d:" % no, keyboard=kb)
             return
         if data.startswith("mn|"):
             key = data.split("|", 1)[1]
@@ -3623,6 +3634,7 @@ def g_stop(chat_id):
 def g_menu(chat_id):
     rows = [[{"text": "%s %s" % (v["emoji"], v["name"]), "callback_data": "gm|new|%s" % k}] for k, v in games.GAMES.items()]
     rows.append([{"text": "🏆 الترتيب", "callback_data": "gm|top"}, {"text": "⚙️ إعدادات الألعاب", "callback_data": "gm|cfg"}])
+    rows.append([{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}])
     return rows
 
 
@@ -3645,12 +3657,13 @@ def g_open(tg, assistant, chat_id, game, user_id, name):
     if cfg["who"] == "admin" and not is_admin(assistant, chat_id, user_id):
         tg.send(chat_id, "اللي يبدأ اللعبة هنا المسؤول بس.")
         return
-    st = {"game": game, "players": {str(user_id): name}, "scores": {}, "round": 0, "used": [],
+    st = {"game": game, "starter": str(user_id), "players": {str(user_id): name}, "scores": {}, "round": 0, "used": [],
           "phase": "join", "deadline": time.time() + JOIN_SECS, "msg": None, "chat": chat_id,
           "answer_secs": int(cfg["answer_secs"])}
     with GLOCK:
         GSTATE[chat_id] = st
-    kb = [[{"text": "🙋 انضم", "callback_data": "gm|join"}, {"text": "▶️ ابدأ", "callback_data": "gm|begin"}]]
+    kb = [[{"text": "🙋 انضم", "callback_data": "gm|join"}, {"text": "▶️ ابدأ", "callback_data": "gm|begin"}],
+          [{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}]]
     solo = "\n\n(انت لوحدك هنا — الألعاب بتبقى أمتع في جروب فيه ناس، بس تقدر تلعب عادي.)" if int(chat_id) > 0 else ""
     mid = tg.send_get_id(chat_id, md_to_html("🎮 %s\n%s\n\nعندك %d ثانية تنضم.%s" % (games.GAMES[game]["name"], g_rules(game), JOIN_SECS, solo)), html=True, keyboard=kb)
     st["msg"] = mid
@@ -3661,7 +3674,7 @@ def g_watch_join(tg, chat_id):
     while True:
         time.sleep(2)
         st = g_alive(chat_id)
-        if not st or st.get("phase") != "join":
+        if not st or st.get("ended") or st.get("phase") != "join":
             return
         left = int(st["deadline"] - time.time())
         if left <= 0:
@@ -3683,7 +3696,7 @@ def g_begin(tg, chat_id):
 
 def g_next_round(tg, chat_id):
     st = g_alive(chat_id)
-    if not st:
+    if not st or st.get("phase") != "play" or st.get("ended"):
         return
     st["round"] += 1
     if st["round"] > GAME_ROUNDS:
@@ -3696,6 +3709,7 @@ def g_next_round(tg, chat_id):
     secs = int(st.get("answer_secs") or 30)
     st["deadline"] = time.time() + secs
     kb = [[{"text": c, "callback_data": "gm|ans|%d" % i}] for i, c in enumerate(rnd["choices"])]
+    kb.append([{"text": "⛔ اقفل اللعبة", "callback_data": "gm|end"}])
     txt = "جولة %d/%d — %s\n\n⏳ %d ثانية" % (st["round"], GAME_ROUNDS, rnd["prompt"], secs)
     if st.get("msg"):
         tg.edit(chat_id, st["msg"], md_to_html(txt), html=True, keyboard=kb)
@@ -3708,7 +3722,9 @@ def g_watch_round(tg, chat_id, round_no):
     while True:
         time.sleep(2)
         st = g_alive(chat_id)
-        if not st or st.get("round") != round_no:
+        if not st or st.get("ended") or st.get("phase") != "play":
+            return
+        if st.get("round") != round_no:
             return
         if st.get("closed"):
             return
@@ -3764,6 +3780,85 @@ def g_finish(tg, assistant, chat_id):
     tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
     g_stop(chat_id)
 
+
+def g_end(tg, assistant, chat_id, user_id, name):
+    """يقفل اللعبة الشغالة. المسموح: اللي بدأها أو المسؤول بس — والتحقق هنا على السيرفر."""
+    st = g_alive(chat_id)
+    if not st or st.get("ended"):
+        tg.send(chat_id, "مفيش لعبة شغالة عشان أقفلها 🎮")
+        return
+    allowed = (str(user_id) == str(st.get("starter"))) or is_admin(assistant, chat_id, user_id)
+    if not allowed:
+        tg.send(chat_id, "اللي بدأ اللعبة أو المسؤول بس هما اللي يقدروا يقفلوها.")
+        return
+    st["ended"] = True
+    st["closed"] = True
+    st["phase"] = "done"
+    lines = ["⛔ %s قفل اللعبة." % name]
+    scores = st.get("scores") or {}
+    names = {str(k): v for k, v in st["players"].items()}
+    if scores:
+        ranked = sorted(scores.items(), key=lambda kv: -kv[1])[:5]
+        lines.append("النتيجة لحد دلوقتي:")
+        for uid, pts in ranked:
+            lines.append("• %s — %d" % (names.get(uid, "لاعب"), pts))
+        lines.append("النقط اتحفظت ✅")
+    else:
+        lines.append("محدش جاب نقط في الجولات اللي فاتت.")
+    kb = [[{"text": "🎮 لعبة تانية", "callback_data": "gm|menu"}]]
+    try:
+        if st.get("msg"):
+            tg.edit(chat_id, st["msg"], md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+        else:
+            tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+    except Exception:
+        tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True, keyboard=kb)
+    g_stop(chat_id)
+
+
+
+# ---------------------------------------------------------------- كلمة واحدة = ميزة
+_AR_DROP = _re.compile("[\u064B-\u0652\u0670\u06D6-\u06ED\u0640]")
+
+
+def _norm(t):
+    t = _AR_DROP.sub("", t or "")
+    t = t.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").replace("ى", "ي")
+    return " ".join(t.split()).strip().lower()
+
+
+QURAN_WORDS = {"قران", "القران", "قرءان", "مصحف", "المصحف"}
+FEATURE_WORDS = {
+    "تنزيل": "dl", "تحميل": "dl", "نزل": "dl", "انزل": "dl", "التنزيل": "dl", "التحميل": "dl",
+    "العاب": "games", "لعبه": "games", "لعبة": "games", "اللعبه": "games", "الالعاب": "games",
+    "ذاكرتي": "mem", "الذاكره": "mem", "ذاكره": "mem", "الذاكرتي": "mem",
+    "اعدادات": "set", "الاعدادات": "set", "ضبط": "set",
+    "مساعده": "help", "help": "help", "المساعده": "help",
+    "القائمه": "menu", "قائمه": "menu", "منيو": "menu", "menu": "menu",
+}
+
+
+def bare_intent(text):
+    """كلمة واحدة البوت فاهمها تفتح ميزتها بدل ما تروح للموديل وتترد بـ«غير معروف»."""
+    n = _norm(text)
+    if not n:
+        return None
+    parts = n.split()
+    if parts[0] in QURAN_WORDS:
+        return ("quran", " ".join(parts[1:]).strip() or None)
+    if len(parts) == 1 and n in FEATURE_WORDS:
+        return (FEATURE_WORDS[n], None)
+    return None
+
+
+def quran_screen(tg, chat_id):
+    """شاشة القرآن: اختار سورة من المشهورة، أو اكتب اسم/رقم، وبعدها اختار القارئ."""
+    kb = [[{"text": "سورة يس", "callback_data": "qs|36"}, {"text": "سورة الكهف", "callback_data": "qs|18"}],
+          [{"text": "سورة الملك", "callback_data": "qs|67"}, {"text": "سورة الرحمن", "callback_data": "qs|55"}],
+          [{"text": "سورة البقرة", "callback_data": "qs|2"}, {"text": "سورة الواقعة", "callback_data": "qs|56"}]]
+    tg.call("sendMessage", {"chat_id": chat_id,
+                            "text": "📖 القرآن — اختار سورة من اللي تحت، أو اكتب اسمها أو رقمها (مثال: يس أو 36).",
+                            "reply_markup": {"inline_keyboard": kb}})
 
 def g_top(tg, assistant, chat_id):
     rows = assistant.db.top_scores(chat_id, 7)
@@ -5139,6 +5234,33 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             if reply:
                 tg.send(chat_id, reply)
             print("TIMING chat=%s command total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
+            return
+        bi = bare_intent(text)
+        if bi:
+            kind, arg = bi
+            if kind == "quran":
+                if arg:
+                    q = quran_request("قرآن " + arg)
+                    if q is not None:
+                        handle_quran(tg, assistant, chat_id, q)
+                    else:
+                        quran_screen(tg, chat_id)
+                else:
+                    quran_screen(tg, chat_id)
+            elif kind == "dl":
+                tg.send_get_id(chat_id, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
+            elif kind == "games":
+                tg.send_get_id(chat_id, "🎮 اختار لعبة:", keyboard=g_menu(chat_id))
+            elif kind == "mem":
+                tg.send(chat_id, assistant.command(chat_id, "/memory") or "لسه فاضي.")
+            elif kind == "set":
+                tg.send_get_id(chat_id, "الإعدادات:", keyboard=[[{"text": "🔕 بلاش رسايل التحديثات", "callback_data": "upd|off"}],
+                                                                  [{"text": "↩️ رجوع", "callback_data": "mn|root"}]])
+            elif kind == "help":
+                tg.send(chat_id, assistant.command(chat_id, "/help") or "اكتب /help")
+            elif kind == "menu":
+                tg.send_get_id(chat_id, "القائمة:", keyboard=menu_root(is_admin(assistant, chat_id, chat_id)))
+            print("INTENT chat=%s kind=%s" % (chat_id, kind), flush=True)
             return
         stop_typing = threading.Event()
         threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
