@@ -3270,7 +3270,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "fast-1"
+BUILD = "typing-2"
 LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
 
 
@@ -6000,6 +6000,28 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/typingprobe"):
+                import urllib.parse as _up5
+
+                qs = _up5.parse_qs(_up5.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        chat = int(qs.get("chat", ["0"])[0] or 0) or getattr(assistant, "owner_id", 0) or 0
+                        r = assistant.tg.call("sendChatAction", {"chat_id": chat, "action": "typing"})
+                        print("TYPING chat=%s ok=%s err=%s (probe)" % (chat, bool((r or {}).get("ok")), "" if (r or {}).get("ok") else str(r)[:120]), flush=True)
+                        out = {"ok": True, "chat": chat, "telegram": r}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/kv"):
                 import urllib.parse as _up
 
@@ -6190,8 +6212,17 @@ def start_health_server(db, me, assistant_handle, assistant=None):
 # ---------------------------------------------------------------- مؤشر الكتابة
 def keep_typing(tg, chat_id, stop_event, every=4):
     """بيبعت "بيكتب..." كل شوية لحد ما الشغل يخلص، عشان يبان إن فيه رد جاي."""
+    first = True
     while not stop_event.is_set():
-        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        try:
+            r = tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            ok = bool((r or {}).get("ok"))
+            err = "" if ok else str((r or {}).get("description") or r)[:120]
+        except Exception as e:
+            ok, err = False, str(e)[:120]
+        if first or not ok:
+            print("TYPING chat=%s ok=%s err=%s" % (chat_id, ok, err), flush=True)
+            first = False
         stop_event.wait(every)
 
 
