@@ -3354,7 +3354,7 @@ class Telegram:
 
     def send(self, chat_id, text, html=False):
         for chunk in split_text(text):
-            params = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+            params = turn_reply_to(chat_id, {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True})
             if html:
                 params["parse_mode"] = "HTML"
             r = self.call("sendMessage", params)
@@ -3366,7 +3366,7 @@ class Telegram:
                     self.call("sendMessage", {"chat_id": chat_id, "text": small})
 
     def send_get_id(self, chat_id, text, html=False, keyboard=None):
-        params = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
+        params = turn_reply_to(chat_id, {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True})
         if html:
             params["parse_mode"] = "HTML"
         if keyboard:
@@ -3475,7 +3475,53 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ua-1"
+BUILD = "reply-1"
+
+# ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
+TURN = {}
+
+
+def turn_set(chat_id, msg):
+    """بيسجل مين صاحب الرسالة ورقمها، عشان الرد يروح عليها."""
+    TURN.clear()
+    if isinstance(msg, dict):
+        frm = msg.get("from") or {}
+        TURN.update({"chat": chat_id, "mid": msg.get("message_id"),
+                     "uid": frm.get("id") or 0,
+                     "name": (frm.get("first_name") or "").strip(), "used": False})
+
+
+def turn_prefix(chat_id, html_ok=False):
+    """في الجروب: اسم اللي بيسأل في أول الرد. لو مالوش اسم: منشن. في الخاص: مفيش."""
+    try:
+        if int(chat_id) >= 0 or TURN.get("chat") != chat_id or TURN.get("used"):
+            return ""
+        TURN["used"] = True
+        nm = TURN.get("name") or ""
+        if nm:
+            return "يا %s، " % nm
+        uid = TURN.get("uid") or 0
+        if uid and html_ok:
+            return '<a href="tg://user?id=%d">يا صاحبي</a> ' % uid
+    except Exception:
+        pass
+    return ""
+
+
+def turn_answer(chat_id, text, html_ok=False):
+    return turn_prefix(chat_id, html_ok) + (text or "")
+
+
+def turn_reply_to(chat_id, params):
+    """بيرجع params فيها reply_to_message_id لو إحنا في جروب وبنرد على رسالة."""
+    try:
+        if int(chat_id) < 0 and TURN.get("chat") == chat_id and TURN.get("mid"):
+            params["reply_to_message_id"] = TURN["mid"]
+            params["allow_sending_without_reply"] = True
+    except Exception:
+        pass
+    return params
+
 LIVE_THROTTLE = 0.5  # تعديل كل نص ثانية تقريبًا: يبان كأنه بيكتب ومن غير ما نضرب حدود تليجرام
 
 
@@ -3679,7 +3725,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
         assistant.db.add_message(mem, "assistant", answer)
         print("FASTPATH kind=clock", flush=True)
         live = LiveMessage(tg, chat_id, mid)
-        live.finish(answer, answer_keyboard())
+        live.finish(turn_answer(chat_id, answer), answer_keyboard())
         if typing is not None:
             typing.set()
         return answer
@@ -3735,12 +3781,12 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                 except Exception:
                     traceback.print_exc()
             msg = msg or getattr(e, "friendly", None) or assistant.explain_error(str(e))
-            live.finish(msg, answer_keyboard())
+            live.finish(turn_answer(chat_id, msg), answer_keyboard())
             return msg
         except Exception as e:
             traceback.print_exc()
             msg = assistant.explain_error(str(e))
-            live.finish(msg, answer_keyboard())
+            live.finish(turn_answer(chat_id, msg), answer_keyboard())
             return msg
         raw = "".join(parts)
         call = brain.extract_json_block(raw)
@@ -3765,7 +3811,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     if not answer:
         answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
     assistant.db.add_message(mem, "assistant", answer)
-    live.finish(answer, answer_keyboard())
+    live.finish(turn_answer(chat_id, answer), answer_keyboard())
     print("STREAMED chat=%s len=%d edits=%d" % (chat_id, len(answer), live.edits), flush=True)
     return answer
 
@@ -6718,6 +6764,7 @@ def looks_like_tool(text):
 def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
+    turn_set(chat_id, msg)
     print("MSG chat=%s: %s" % (chat_id, text[:120]), flush=True)
     # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
     stop_typing = threading.Event()
@@ -6824,7 +6871,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     reply = assistant.handle(chat_id, text, progress=progress)
                 except Exception as e:
                     reply = "حصل خطأ عندي: " + str(e)[:200]
-                tg.edit(chat_id, mid, md_to_html(reply, False), html=True, keyboard=answer_keyboard())
+                tg.edit(chat_id, mid, md_to_html(turn_answer(chat_id, reply, True), False), html=True, keyboard=answer_keyboard())
             else:
                 stream_answer(tg, assistant, chat_id, text, typing=stop_typing)
         finally:
@@ -6832,7 +6879,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         print("TIMING chat=%s total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
     except Exception:
         traceback.print_exc()
-        tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
+        tg.send(chat_id, turn_answer(chat_id, "حصل خطأ عندي. جرّب تاني."))
 
 
 # ---------------------------------------------------------------- التشغيل
