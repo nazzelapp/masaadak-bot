@@ -1,0 +1,3189 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# ملف واحد: كل الكود في ملف واحد عشان يشتغل من أي مكان.
+
+
+# الملفات بقت ملف واحد: الأسماء دي بتشاور على نفس الموديول عشان الكود القديم يشتغل زي ما هو
+import sys as _sys
+_self = _sys.modules[__name__]
+brain = memory_brain = net = store = tools_impl = webui = media = _self
+
+
+# ======================================================================
+# من الملف: net.py
+# ======================================================================
+"""اتصالات HTTP محفوظة (keep-alive) بدل ما نفتح اتصال جديد كل مرة.
+
+كل ثريد عنده اتصاله الخاص بكل دومين، عشان الـ long-polling ما يقفلش باقي الشغل.
+لو السيرفر قفل الاتصال من ناحيته، بنعمل محاولة تانية باتصال جديد.
+"""
+import http.client
+import ssl
+import threading
+
+_lock = threading.Lock()
+_pool = {}
+
+
+class HttpError(Exception):
+    def __init__(self, status, body):
+        self.status = status
+        self.body = body
+        super().__init__("HTTP %s: %s" % (status, body[:300]))
+
+
+def _key(host):
+    return (host, threading.get_ident())
+
+
+def _conn(host, timeout):
+    k = _key(host)
+    c = _pool.get(k)
+    if c is None:
+        c = http.client.HTTPSConnection(host, timeout=timeout, context=ssl.create_default_context())
+        _pool[k] = c
+    return c
+
+
+def _drop(host):
+    k = _key(host)
+    with _lock:
+        c = _pool.pop(k, None)
+    if c is not None:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def post(host, path, body, headers=None, timeout=60, retries=1):
+    """POST بيرجع (status, body_bytes, headers_dict). بيرفع HttpError لو الحالة >= 400."""
+    hdrs = {"Connection": "keep-alive"}
+    if headers:
+        hdrs.update(headers)
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            c = _conn(host, timeout)
+            c.request("POST", path, body=body, headers=hdrs)
+            r = c.getresponse()
+            data = r.read()
+            if r.status >= 400:
+                raise HttpError(r.status, data.decode("utf-8", "replace"))
+            return r.status, data, dict(r.getheaders())
+        except HttpError:
+            raise
+        except Exception as e:  # اتصال ميت أو الشبكة قطعت
+            last = e
+            _drop(host)
+            if attempt == retries:
+                raise
+    raise last
+
+
+def get(host, path, headers=None, timeout=45, retries=1):
+    hdrs = {"Connection": "keep-alive"}
+    if headers:
+        hdrs.update(headers)
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            c = _conn(host, timeout)
+            c.request("GET", path, headers=hdrs)
+            r = c.getresponse()
+            data = r.read()
+            if r.status >= 400:
+                raise HttpError(r.status, data.decode("utf-8", "replace"))
+            return r.status, data, dict(r.getheaders())
+        except HttpError:
+            raise
+        except Exception as e:
+            last = e
+            _drop(host)
+            if attempt == retries:
+                raise
+    raise last
+
+# ======================================================================
+# من الملف: store.py
+# ======================================================================
+"""الذاكرة: كل حاجة بتتحفظ في ملف SQLite واحد، فمفيش حاجة بتضيع لو البوت قفل وفتح."""
+import sqlite3
+import threading
+import datetime
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS facts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  due_at TEXT NOT NULL,
+  sent INTEGER NOT NULL DEFAULT 0,
+  ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    mem INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS web_convs (
+    conv_id TEXT PRIMARY KEY,
+    title TEXT,
+    updated TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id);
+CREATE INDEX IF NOT EXISTS idx_rem_due ON reminders(sent, due_at);
+"""
+
+
+def now_str():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Store:
+    """وصلة واحدة بقاعدة البيانات، محمية بقفل عشان أكتر من ثريد يستخدموها."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock:
+            self.db.executescript(SCHEMA)
+            self.db.commit()
+        self._migrate()
+
+    def _migrate(self):
+        """يضيف الأعمدة الجديدة لقاعدة قديمة من غير ما يمسح حاجة."""
+        with self.lock:
+            mcols = [r[1] for r in self.db.execute("PRAGMA table_info(messages)")]
+            if "distilled" not in mcols:
+                self.db.execute("ALTER TABLE messages ADD COLUMN distilled INTEGER NOT NULL DEFAULT 0")
+            fcols = [r[1] for r in self.db.execute("PRAGMA table_info(facts)")]
+            if "status" not in fcols:
+                self.db.execute("ALTER TABLE facts ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "superseded_by" not in fcols:
+                self.db.execute("ALTER TABLE facts ADD COLUMN superseded_by INTEGER")
+            self.db.commit()
+
+    # ---------- المحادثة ----------
+    def add_message(self, chat_id, role, content):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO messages (chat_id, role, content, ts) VALUES (?,?,?,?)",
+                (chat_id, role, content, now_str()),
+            )
+            self.db.commit()
+
+    def history(self, chat_id, limit=20):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT role, content FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+                (chat_id, limit),
+            ).fetchall()
+        return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    def clear_history(self, chat_id):
+        with self.lock:
+            self.db.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+
+    # ---------- الذاكرة الدائمة ----------
+    def add_fact(self, chat_id, text):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO facts (chat_id, text, ts) VALUES (?,?,?)",
+                (chat_id, text, now_str()),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def facts(self, chat_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, text FROM facts WHERE chat_id=? AND status='active' ORDER BY id", (chat_id,)
+            ).fetchall()
+        return [(r["id"], r["text"]) for r in rows]
+
+    def facts_active(self, chat_id):
+        return self.facts(chat_id)
+
+    def supersede(self, chat_id, old_id, new_id):
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE facts SET status='superseded', superseded_by=? WHERE id=? AND chat_id=?",
+                (new_id, old_id, chat_id),
+            )
+            self.db.commit()
+            return cur.rowcount
+
+    def undistilled(self, chat_id, limit=8):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, role, content FROM messages WHERE chat_id=? AND distilled=0 ORDER BY id LIMIT ?",
+                (chat_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_distilled(self, ids):
+        if not ids:
+            return
+        with self.lock:
+            self.db.executemany("UPDATE messages SET distilled=1 WHERE id=?", [(i,) for i in ids])
+            self.db.commit()
+
+    def forget(self, chat_id, fact_id):
+        with self.lock:
+            cur = self.db.execute(
+                "DELETE FROM facts WHERE chat_id=? AND id=?", (chat_id, fact_id)
+            )
+            self.db.commit()
+            return cur.rowcount
+
+    # ---------- التذكيرات ----------
+    def add_reminder(self, chat_id, text, due_at):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO reminders (chat_id, text, due_at, sent, ts) VALUES (?,?,?,0,?)",
+                (chat_id, text, due_at, now_str()),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def due_reminders(self):
+        stamp = now_str()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, chat_id, text, due_at FROM reminders "
+                "WHERE sent=0 AND due_at<=? ORDER BY due_at",
+                (stamp,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_sent(self, reminder_id):
+        with self.lock:
+            self.db.execute("UPDATE reminders SET sent=1 WHERE id=?", (reminder_id,))
+            self.db.commit()
+
+    def pending_reminders(self, chat_id):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, text, due_at FROM reminders "
+                "WHERE chat_id=? AND sent=0 ORDER BY due_at",
+                (chat_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------- إعدادات ----------
+
+    # ---- طابور الردود المؤجلة لما كل المزودين يقعوا ----
+    def add_queue(self, chat_id, mem, text):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO queue (chat_id, mem, text, tries, done, ts) VALUES (?,?,?,0,0,?)",
+                (chat_id, mem, text, now_str()),
+            )
+            self.db.commit()
+            return cur.lastrowid
+
+    def pending_queue(self, limit=3):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, chat_id, mem, text, tries FROM queue WHERE done=0 ORDER BY id LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def bump_queue(self, qid):
+        with self.lock:
+            self.db.execute("UPDATE queue SET tries=tries+1 WHERE id=?", (qid,))
+            self.db.commit()
+
+    def finish_queue(self, qid):
+        with self.lock:
+            self.db.execute("UPDATE queue SET done=1 WHERE id=?", (qid,))
+            self.db.commit()
+
+
+    # ---- محادثات الويب ----
+    def save_conv(self, conv_id, title):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO web_convs (conv_id, title, updated) VALUES (?,?,?) "
+                "ON CONFLICT(conv_id) DO UPDATE SET title=excluded.title, updated=excluded.updated",
+                (conv_id, (title or "")[:120], now_str()),
+            )
+            self.db.commit()
+
+    def list_convs(self, limit=50):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT conv_id, title, updated FROM web_convs ORDER BY updated DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+    def last_user(self, chat_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT content FROM messages WHERE chat_id=? AND role='user' ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+        return row["content"] if row else None
+
+    def delete_last_assistant(self, chat_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT id FROM messages WHERE chat_id=? AND role='assistant' ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            if row:
+                self.db.execute("DELETE FROM messages WHERE id=?", (row["id"],))
+                self.db.commit()
+                return True
+        return False
+
+    def get_setting(self, key, default=None):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT value FROM settings WHERE key=?", (key,)
+            ).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key, value):
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO settings (key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            self.db.commit()
+
+# ======================================================================
+# من الملف: tools_impl.py
+# ======================================================================
+"""أدوات البوت: بحث في النت، تنزيل ملف من لينك، وتذكيرات. كلها مجانية ومن غير مفاتيح."""
+import html
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+UA = (
+    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+)
+
+
+def _fetch(url, timeout=30, data=None, headers=None):
+    hdrs = {"User-Agent": UA, "Accept-Language": "ar,en;q=0.8"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(), dict(r.headers), r.geturl()
+
+
+def _clean(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _ddg_html(query):
+    """DuckDuckGo بدون مفتاح. لو الشكل اتغير، بنرجع لستايل تاني (lite)."""
+    results = []
+    try:
+        body, _, _ = _fetch(
+            "https://html.duckduckgo.com/html/",
+            data=urllib.parse.urlencode({"q": query}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        page = body.decode("utf-8", "replace")
+        blocks = re.findall(
+            r'<a rel="nofollow" class="result__a" href="(.*?)".*?>(.*?)</a>(.*?)(?=<a rel="nofollow" class="result__a"|$)',
+            page,
+            re.S,
+        )
+        for href, title, rest in blocks[:6]:
+            link = html.unescape(href)
+            if "uddg=" in link:
+                link = urllib.parse.unquote(re.search(r"uddg=([^&]+)", link).group(1))
+            snippet = _clean(re.search(r'class="result__snippet".*?>(.*?)</a>', rest, re.S).group(1)) if 'result__snippet' in rest else ""
+            results.append({"title": _clean(title), "url": link, "snippet": snippet[:300]})
+    except Exception:
+        pass
+    if results:
+        return results
+    # خطة بديلة: نسخة lite
+    try:
+        body, _, _ = _fetch(
+            "https://lite.duckduckgo.com/lite/",
+            data=urllib.parse.urlencode({"q": query}).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        page = body.decode("utf-8", "replace")
+        for href, title in re.findall(r'<a rel="nofollow" href="([^"]+)"[^>]*>(.*?)</a>', page, re.S)[:6]:
+            link = html.unescape(href)
+            if link.startswith("//"):
+                link = "https:" + link
+            if "duckduckgo.com" in link:
+                continue
+            results.append({"title": _clean(title), "url": link, "snippet": ""})
+    except Exception:
+        pass
+    return results
+
+
+def _wikipedia(query, lang="ar"):
+    """خطة أخيرة: ويكيبيديا. مفيدة للأسئلة العامة والمصطلحات."""
+    try:
+        api = (
+            "https://%s.wikipedia.org/w/api.php?action=query&list=search&format=json"
+            "&srlimit=4&srsearch=%s" % (lang, urllib.parse.quote(query))
+        )
+        body, _, _ = _fetch(api)
+        import json as _json
+
+        data = _json.loads(body.decode("utf-8"))
+        out = []
+        for item in data.get("query", {}).get("search", []):
+            title = item["title"]
+            out.append(
+                {
+                    "title": title,
+                    "url": "https://%s.wikipedia.org/wiki/%s" % (lang, urllib.parse.quote(title.replace(" ", "_"))),
+                    "snippet": _clean(item.get("snippet", "")),
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def _ddg_instant(query):
+    """DuckDuckGo Instant Answer: ملخص جاهز + لينكات مرتبطة. بيشتغل من غير مفتاح ومن أي شبكة."""
+    import json as _json
+
+    try:
+        body, _, _ = _fetch(
+            "https://api.duckduckgo.com/?format=json&no_html=1&skip_disambig=1&q="
+            + urllib.parse.quote(query)
+        )
+        data = _json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return []
+    out = []
+    if data.get("AbstractText"):
+        out.append(
+            {
+                "title": data.get("Heading") or query,
+                "url": data.get("AbstractURL") or "https://duckduckgo.com/?q=" + urllib.parse.quote(query),
+                "snippet": _clean(data["AbstractText"])[:400],
+            }
+        )
+    for topic in data.get("RelatedTopics", [])[:6]:
+        if isinstance(topic, dict) and topic.get("FirstURL"):
+            out.append(
+                {
+                    "title": _clean(topic.get("Text", ""))[:80],
+                    "url": topic["FirstURL"],
+                    "snippet": _clean(topic.get("Text", ""))[:250],
+                }
+            )
+        elif isinstance(topic, dict):
+            for sub in topic.get("Topics", [])[:2]:
+                if sub.get("FirstURL"):
+                    out.append(
+                        {"title": _clean(sub.get("Text", ""))[:80], "url": sub["FirstURL"], "snippet": ""}
+                    )
+    return out
+
+
+def web_search(query, max_results=5):
+    """يرجع نص جاهز للموديل: نتايج البحث بلينكاتها."""
+    query = (query or "").strip()
+    if not query:
+        return "مفيش كلمة بحث."
+    results, source = _ddg_html(query)[:max_results], "DuckDuckGo"
+    if not results:
+        results, source = _ddg_instant(query)[:max_results], "DuckDuckGo (ملخص)"
+    if not results:
+        results, source = _wikipedia(query)[:max_results], "ويكيبيديا"
+    if not results:
+        return "البحث مرجعش نتايج دلوقتي. جرّب صيغة تانية للكلمة."
+    lines = ["نتايج البحث عن: %s (المصدر: %s)" % (query, source)]
+    for i, r in enumerate(results, 1):
+        lines.append("%d) %s\n%s\n%s" % (i, r["title"], r["url"], r["snippet"]))
+    return "\n".join(lines)
+
+
+def safe_name(name, fallback="file"):
+    name = os.path.basename(name or "").strip()
+    name = re.sub(r"[^\w\u0600-\u06FF.\- ]", "_", name)
+    name = name.strip(" ._") or fallback
+    return name[:120]
+
+
+def download_file(url, folder, max_mb=20):
+    """بينزّل أي لينك (ملف/صورة/PDF) على الجهاز. بيرجع dict فيه المسار والاسم والحجم."""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "اللينك لازم يبدأ بـ http أو https"}
+    os.makedirs(folder, exist_ok=True)
+    limit = max_mb * 1024 * 1024
+    try:
+        body, headers, final_url = _fetch(url, timeout=60)
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": "السيرفر رفض التحميل (HTTP %s)" % e.code}
+    except Exception as e:
+        return {"ok": False, "error": "مش قادر أوصل للينك: %s" % e}
+    if len(body) > limit:
+        return {"ok": False, "error": "الملف أكبر من %d ميجا" % max_mb}
+    if not body:
+        return {"ok": False, "error": "الملف فاضي"}
+
+    name = ""
+    disp = headers.get("Content-Disposition") or ""
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disp)
+    if m:
+        name = urllib.parse.unquote(m.group(1))
+    if not name:
+        path_part = urllib.parse.urlparse(final_url).path
+        name = os.path.basename(path_part) or "file"
+        if "." not in name:
+            ctype = (headers.get("Content-Type") or "").split(";")[0].strip()
+            ext = {
+                "application/pdf": ".pdf",
+                "image/jpeg": ".jpg",
+                "image/png": ".png",
+                "text/plain": ".txt",
+                "application/zip": ".zip",
+            }.get(ctype, "")
+            name += ext
+    name = safe_name(name)
+    path = os.path.join(folder, name)
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(path):
+        path = "%s-%d%s" % (base, n, ext)
+        n += 1
+    with open(path, "wb") as f:
+        f.write(body)
+    return {
+        "ok": True,
+        "path": path,
+        "name": os.path.basename(path),
+        "bytes": len(body),
+        "size": human_size(len(body)),
+        "content_type": headers.get("Content-Type", ""),
+    }
+
+
+def human_size(n):
+    for unit in ("بايت", "كيلو", "ميجا", "جيجا"):
+        if n < 1024 or unit == "جيجا":
+            return ("%d %s" % (n, unit)) if unit == "بايت" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+# ======================================================================
+# من الملف: media.py
+# ======================================================================
+"""محرك التنزيل: yt-dlp + ffmpeg. نفس منطق تطبيق نزّل، بس كأدوات جوه البوت."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.parse
+
+MEDIA_HOSTS = (
+    "facebook.com", "fb.watch", "fb.me", "instagram.com", "tiktok.com",
+    "twitter.com", "x.com", "youtube.com", "youtu.be", "vimeo.com",
+    "dailymotion.com", "reddit.com", "soundcloud.com", "twitch.tv",
+    "pinterest.com", "snapchat.com", "threads.net",
+)
+DIRECT_EXT = (".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".wav", ".ogg", ".flac")
+
+MAX_MB = 48          # حد تليجرام للبوتات 50 ميجا
+DL_TIMEOUT = 240     # ثانية
+
+
+def find_url(text):
+    m = re.search(r"https?://[^\s<>\"']+", text or "")
+    return m.group(0).rstrip(").,،") if m else None
+
+
+def is_media_url(url):
+    if not url:
+        return False
+    low = url.lower()
+    host = urllib.parse.urlparse(low).netloc
+    if any(host.endswith(h) or ("." + h) in host for h in MEDIA_HOSTS):
+        return True
+    path = urllib.parse.urlparse(low).path
+    return path.endswith(DIRECT_EXT)
+
+
+def media_link_in(text):
+    u = find_url(text)
+    return u if u and is_media_url(u) else None
+
+
+def _ytdlp():
+    return shutil.which("yt-dlp") or "yt-dlp"
+
+
+def _ffmpeg_location():
+    """ffmpeg: من النظام، أو النسخة اللي بتيجي مع imageio-ffmpeg."""
+    p = shutil.which("ffmpeg")
+    if p:
+        return os.path.dirname(p)
+    try:
+        import imageio_ffmpeg
+
+        return os.path.dirname(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        return None
+
+
+def _env():
+    e = dict(os.environ)
+    e.setdefault("PYTHONIOENCODING", "utf-8")
+    loc = _ffmpeg_location()
+    if loc:
+        e["PATH"] = loc + os.pathsep + e.get("PATH", "")
+    return e
+
+
+def _run(args, timeout=DL_TIMEOUT):
+    cmd = [_ytdlp(), "--no-warnings", "--no-playlist", "--no-progress"] + args
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_env())
+    except subprocess.TimeoutExpired:
+        return None, "timeout", "", int((time.time() - t0) * 1000)
+    return p.returncode, p.stdout, p.stderr, int((time.time() - t0) * 1000)
+
+
+def _friendly_error(err, url=""):
+    """رسايل الفشل الواضحة زي تطبيق نزّل."""
+    e = (err or "").lower()
+    if "drm" in e or "protected" in e:
+        return "الفيديو ده محمي بـ DRM، مش ممكن يتنزّل بأي أداة."
+    if "login" in e or "private" in e or "cookies" in e:
+        return "المحتوى ده محتاج تسجيل دخول أو حساب خاص، فمش ممكن أوصله."
+    if "sign in to confirm" in e or "not a bot" in e or "bot" in e and "youtube" in e:
+        return ("يوتيوب رافض السيرفر بتاعي لأنه IP مركز بيانات (Render). ده قيد من عندهم "
+                "ومش عيب في اللينك — أي لينك يوتيوب هيرفض من السيرفر ده.")
+    if "unsupported url" in e or "no suitable" in e:
+        return "اللينك ده مش من موقع مدعوم، أو مش فيه فيديو أقدر أنزّله."
+    if "unable to extract" in e or "failed to extract" in e:
+        return "الموقع رافض يديني الملف. جرّب تفتح اللينك في المتصفح وتتأكد إنه شغال."
+    if "max-filesize" in e or "too large" in e:
+        return "الملف أكبر من الحد (%d ميجا)، مش هينفع يتبعت في تليجرام." % MAX_MB
+    if "timed out" in e or "timeout" in e:
+        return "التنزيل أخد وقت أطول من المسموح. جرّب تاني أو اختار جودة أقل."
+    return ""
+
+
+def probe(url):
+    """بيوصف اللينك قبل التنزيل: العنوان، المدة، والجودات المتاحة."""
+    code, out, err, ms = _run(["-J", url], timeout=90)
+    if code != 0 or not out.strip():
+        return {"ok": False, "error": _friendly_error(err) or ("مش قادر أقرا اللينك: " + (err or "")[-200:])}
+    try:
+        info = json.loads(out)
+    except Exception:
+        return {"ok": False, "error": "رد الموقع مش مفهوم."}
+    heights = set()
+    for f in info.get("formats") or []:
+        h = f.get("height")
+        if isinstance(h, int) and h >= 240:
+            heights.add(h)
+    return {
+        "ok": True,
+        "title": (info.get("title") or "فيديو")[:120],
+        "duration": info.get("duration") or 0,
+        "heights": sorted(heights, reverse=True)[:6],
+        "uploader": info.get("uploader") or "",
+        "is_live": bool(info.get("is_live")),
+        "ms": ms,
+    }
+
+
+def _clean_name(name, fallback="video"):
+    """اسم ملف عربي مقبول في تليجرام ومن غير حروف ممنوعة في اللينكس."""
+    name = (name or "").strip() or fallback
+    name = re.sub(r"[\\/:*?\"<>|\r\n\t]+", " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if len(name) > 90:
+        name = name[:90].rstrip()
+    return name or fallback
+
+
+def _fmt(height):
+    if height in (1080, 720, 480, 360):
+        return "bv*[height<=%d]+ba/b[height<=%d]/b" % (height, height)
+    return "bv*+ba/b"
+
+
+def download(url, outdir, quality="best", audio_only=False, max_mb=MAX_MB):
+    """بينزّل اللينك وبيرجع مسار الملف واسمه وحجمه."""
+    os.makedirs(outdir, exist_ok=True)
+    for f in os.listdir(outdir):
+        if f.startswith("dl-"):
+            try:
+                os.remove(os.path.join(outdir, f))
+            except Exception:
+                pass
+    base = ["-o", os.path.join(outdir, "dl-%(id)s.%(ext)s"), "--restrict-filenames"]
+    if audio_only:
+        args = base + ["-x", "--audio-format", "mp3", "--audio-quality", "5"]
+    else:
+        args = base + ["-f", _fmt(quality), "--merge-output-format", "mp4"]
+    args += ["--max-filesize", "%dM" % max_mb, url]
+    code, out, err, ms = _run(args)
+    files = [os.path.join(outdir, f) for f in os.listdir(outdir) if f.startswith("dl-")]
+    if code != 0 or not files:
+        return {"ok": False, "error": _friendly_error(err) or "التنزيل فشل. جرّب تاني.", "ms": ms}
+    path = max(files, key=os.path.getsize)
+    size = os.path.getsize(path)
+    if size > max_mb * 1024 * 1024:
+        return {"ok": False, "error": "الملف أكبر من الحد (%d ميجا)." % max_mb, "ms": ms}
+    ext = os.path.splitext(path)[1] or ".mp4"
+    title = ""
+    try:
+        code2, out2, err2, _ = _run(["-J", url], timeout=60)
+        if code2 == 0 and out2.strip():
+            title = json.loads(out2).get("title") or ""
+    except Exception:
+        pass
+    name = _clean_name(title) + ext
+    final = os.path.join(outdir, name)
+    try:
+        os.replace(path, final)
+    except Exception:
+        final = path
+    return {
+        "ok": True,
+        "path": final,
+        "name": os.path.basename(final),
+        "size": _human(size),
+        "bytes": size,
+        "ms": ms,
+    }
+
+
+def _human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return "%.1f %s" % (n, unit) if unit != "B" else "%d B" % n
+        n /= 1024.0
+    return "%.1f TB" % n
+
+
+def search(query, limit=5):
+    """بحث بالاسم: بيرجع أول نتايج بعنوانها ومدتها ولينكها."""
+    q = "ytsearch%d:%s" % (limit, query)
+    code, out, err, ms = _run(["-J", "--flat-playlist", q], timeout=90)
+    if code != 0 or not out.strip():
+        return {"ok": False, "error": _friendly_error(err) or "البحث مش راضي يشتغل دلوقتي."}
+    try:
+        info = json.loads(out)
+    except Exception:
+        return {"ok": False, "error": "رد البحث مش مفهوم."}
+    items = []
+    for e in (info.get("entries") or [])[:limit]:
+        if not e:
+            continue
+        items.append(
+            {
+                "id": e.get("id") or "",
+                "title": (e.get("title") or "")[:100],
+                "duration": e.get("duration") or 0,
+                "url": e.get("url") or ("https://www.youtube.com/watch?v=" + (e.get("id") or "")),
+            }
+        )
+    return {"ok": True, "items": items, "ms": ms}
+
+
+# ---------------- القرآن ----------------
+QURAN_SURAHS = ['الفاتحة', 'البقرة', 'آل عمران', 'النساء', 'المائدة', 'الأنعام', 'الأعراف', 'الأنفال', 'التوبة', 'يونس', 'هود', 'يوسف', 'الرعد', 'إبراهيم', 'الحجر', 'النحل', 'الإسراء', 'الكهف', 'مريم', 'طه', 'الأنبياء', 'الحج', 'المؤمنون', 'النور', 'الفرقان', 'الشعراء', 'النمل', 'القصص', 'العنكبوت', 'الروم', 'لقمان', 'السجدة', 'الأحزاب', 'سبأ', 'فاطر', 'يس', 'الصافات', 'ص', 'الزمر', 'غافر', 'فصلت', 'الشورى', 'الزخرف', 'الدخان', 'الجاثية', 'الأحقاف', 'محمد', 'الفتح', 'الحجرات', 'ق', 'الذاريات', 'الطور', 'النجم', 'القمر', 'الرحمن', 'الواقعة', 'الحديد', 'المجادلة', 'الحشر', 'الممتحنة', 'الصف', 'الجمعة', 'المنافقون', 'التغابن', 'الطلاق', 'التحريم', 'الملك', 'القلم', 'الحاقة', 'المعارج', 'نوح', 'الجن', 'المزمل', 'المدثر', 'القيامة', 'الإنسان', 'المرسلات', 'النبأ', 'النازعات', 'عبس', 'التكوير', 'الانفطار', 'المطففين', 'الانشقاق', 'البروج', 'الطارق', 'الأعلى', 'الغاشية', 'الفجر', 'البلد', 'الشمس', 'الليل', 'الضحى', 'الشرح', 'التين', 'العلق', 'القدر', 'البينة', 'الزلزلة', 'العاديات', 'القارعة', 'التكاثر', 'العصر', 'الهمزة', 'الفيل', 'قريش', 'الماعون', 'الكوثر', 'الكافرون', 'النصر', 'المسد', 'الإخلاص', 'الفلق', 'الناس']
+
+RECITERS = {'العفاسي': ('https://server8.mp3quran.net/afs/', 'مشاري راشد العفاسي'), 'المنشاوي': ('https://server10.mp3quran.net/minsh/', 'محمد صديق المنشاوي'), 'المعيقلي': ('https://server12.mp3quran.net/maher/', 'ماهر المعيقلي'), 'الدوسري': ('https://server11.mp3quran.net/yasser/', 'ياسر الدوسري'), 'السديس': ('https://server11.mp3quran.net/sds/', 'عبد الرحمن السديس'), 'الشريم': ('https://server7.mp3quran.net/shur/', 'سعود الشريم'), 'الغامدي': ('https://server7.mp3quran.net/s_gmd/', 'سعد الغامدي'), 'العجمي': ('https://server8.mp3quran.net/ajm/', 'أحمد العجمي'), 'الحصري': ('https://server13.mp3quran.net/husr/', 'محمود خليل الحصري'), 'الطبلاوي': ('https://server12.mp3quran.net/tblawi/', 'محمد محمود الطبلاوي')}
+
+DEFAULT_RECITER = "العفاسي"
+
+
+def _norm_ar(t):
+    t = (t or "").strip()
+    t = re.sub(r"^(سورة|سوره)\s+", "", t)
+    t = re.sub(r"[أإآ]", "ا", t).replace("ة", "ه").replace("ى", "ي")
+    t = re.sub(r"[\u064B-\u0652\u0670]", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def quran_surah(name_or_num):
+    """رقم السورة من اسمها أو رقمها: (رقم، اسم) أو None."""
+    raw = str(name_or_num or "").strip()
+    if raw.isdigit():
+        n = int(raw)
+        return (n, QURAN_SURAHS[n - 1]) if 1 <= n <= 114 else None
+    want = _norm_ar(raw)
+    if not want:
+        return None
+    for i, name in enumerate(QURAN_SURAHS, 1):
+        if _norm_ar(name) == want:
+            return i, name
+    for i, name in enumerate(QURAN_SURAHS, 1):
+        if want in _norm_ar(name) or _norm_ar(name) in want:
+            return i, name
+    return None
+
+
+def reciter_key(name):
+    if not name:
+        return DEFAULT_RECITER
+    want = _norm_ar(name)
+    for key in RECITERS:
+        if _norm_ar(key) in want or want in _norm_ar(key):
+            return key
+    return DEFAULT_RECITER
+
+
+def quran_url(surah_no, reciter=None):
+    key = reciter_key(reciter)
+    base = RECITERS[key][0]
+    return base + str(int(surah_no)).zfill(3) + ".mp3", key
+
+# ======================================================================
+# من الملف: brain.py
+# ======================================================================
+"""المخ: بيكلم موديل مجاني (Gemini أو Groq) من غير أي مكتبة خارجية، بـ urllib بس."""
+import json
+import re
+import time
+
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+# لو الموديل الافتراضي اتقفل أو اتغير اسمه، بنجرب اللي بعده
+# الأسرع أولاً: flash-lite أسرع من flash بفرق واضح، و8b على Groq أسرع موديل مجاني عندهم
+GEMINI_FALLBACKS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+GROQ_FALLBACKS = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+OPENROUTER_FALLBACKS = ["meta-llama/llama-3.3-70b-instruct:free", "google/gemini-2.0-flash-exp:free"]
+
+_COOLDOWN = {}
+COOLDOWN_SECONDS = 180
+
+
+def _healthy(key):
+    until = _COOLDOWN.get(key)
+    return until is None or time.time() >= until
+
+
+def _mark_unhealthy(key):
+    _COOLDOWN[key] = time.time() + COOLDOWN_SECONDS
+
+
+def _mark_healthy(key):
+    _COOLDOWN.pop(key, None)
+
+
+STRONG_ALWAYS = (
+    "خطة", "خطط", "حلل", "تحليل", "احسب", "قارن", "اشرح بالتفصيل", "برمج", "كود",
+    "معادلة", "اثبت", "برهان", "debug", "solve", "استنتاج", "احتمالات",
+)
+
+STRONG_HINTS = (
+    "كود", "برمج", "برمجة", "code", "python", "دالة", "debug", "خطأ في الكود",
+    "احسب", "معادلة", "حلل", "تحليل", "اثبت", "برهان", "قارن", "خطة", "خطط",
+    "اشرح بالتفصيل", "math", "solve", "إحصاء", "احتمالات", "استنتاج",
+)
+
+
+def wants_strong(text):
+    """قرار رخيص من غير أي نداء موديل: هل الرسالة محتاجة موديل أقوى؟"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if "```" in t:
+        return True
+    if any(h in low for h in STRONG_ALWAYS):
+        return True
+    if re.search(r"\b(def |class |return |import |function |console\.log|print\()", t):
+        return True
+    if re.search(r"\d\s*[+\-*/=^]\s*\d", t):
+        return True
+    if len(t) > 800:
+        return True
+    hits = sum(1 for h in STRONG_HINTS if h in low)
+    if hits >= 1 and (len(t) >= 40 or any(c.isdigit() for c in t)):
+        return True
+    return False
+
+
+RETRY_STATUS = (429, 500, 502, 503, 504)
+FATAL_STATUS = (400, 401, 403)
+
+
+class ModelError(Exception):
+    def __init__(self, msg, status=None, friendly=None):
+        super().__init__(msg)
+        self.status = status
+        self.friendly = friendly
+
+
+def friendly_for(status):
+    """رسالة قصيرة للمستخدم، من غير أكواد ولا JSON."""
+    if status in (429, 503):
+        return "الخدمة مزحومة شوية دلوقتي 🙏 بحاول تاني، ولو فضلت مزحومة استنى دقيقة وجرّب."
+    if status in FATAL_STATUS:
+        return "المفتاح مش مقبول. راجع MODEL_API_KEY."
+    return "حصلت مشكلة مؤقتة في الخدمة، جرّب تاني بعد شوية."
+
+
+def _split(url):
+    """يقسم اللينك لدومين ومسار، عشان نستخدم اتصال محفوظ."""
+    rest = url.split("://", 1)[-1]
+    host, _, path = rest.partition("/")
+    return host, "/" + path
+
+
+def _post(url, payload, headers, timeout=60):
+    host, path = _split(url)
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", "User-Agent": "masaadak/1.0"}
+    hdrs.update(headers)
+    try:
+        _, body, _ = net.post(host, path, data, hdrs, timeout=timeout)
+        return json.loads(body.decode("utf-8"))
+    except net.HttpError as e:
+        raise ModelError("HTTP %s: %s" % (e.status, e.body[:600]), status=e.status, friendly=friendly_for(e.status))
+    except Exception as e:  # الشبكة قطعت، الدومين محجوب، إلخ
+        raise ModelError("شبكة: %s" % e)
+
+
+def _get(url, timeout=30):
+    host, path = _split(url)
+    try:
+        _, body, _ = net.get(host, path, {"User-Agent": "masaadak/1.0"}, timeout=timeout)
+        return json.loads(body.decode("utf-8"))
+    except net.HttpError as e:
+        raise ModelError("HTTP %s: %s" % (e.status, e.body[:300]), status=e.status, friendly=friendly_for(e.status))
+    except Exception as e:
+        raise ModelError("شبكة: %s" % e)
+
+
+class Model:
+    """واجهة واحدة لموديل نصي. provider = gemini أو groq."""
+
+    def __init__(self, provider, api_key, model_name="", strong_name="", groq_key="", groq_model="",
+                 openrouter_key="", openrouter_model=""):
+        self.provider = (provider or "gemini").strip().lower()
+        self.api_key = (api_key or "").strip()
+        self.model_name = (model_name or "").strip()
+        self.strong_name = (strong_name or "").strip()
+        self.groq_key = (groq_key or "").strip()
+        self.groq_model = (groq_model or "").strip()
+        self.openrouter_key = (openrouter_key or "").strip()
+        self.openrouter_model = (openrouter_model or "").strip()
+        self._tried = []
+
+    # ---- Gemini ----
+    def _gemini_candidates(self):
+        cands = [self.model_name] if self.model_name else []
+        cands += [m for m in GEMINI_FALLBACKS if m not in cands]
+        return cands
+
+    def _gemini_list_models(self):
+        """يسأل جوجل إيه الموديلات المتاحة فعلاً دلوقتي، بدل ما نفترض."""
+        data = _get(GEMINI_URL + "/models?key=" + self.api_key + "&pageSize=100")
+        names = []
+        for m in data.get("models", []):
+            methods = m.get("supportedGenerationMethods", [])
+            if "generateContent" in methods:
+                names.append(m["name"].split("/")[-1])
+        return names
+
+    def _gemini_call(self, model, system, messages):
+        url = GEMINI_URL + "/models/" + model + ":generateContent?key=" + self.api_key
+        contents = []
+        for m in messages:
+            role = "model" if m["role"] == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": m["content"]}]})
+        payload = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 400},
+        }
+        data = _post(url, payload, {"Content-Type": "application/json"})
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts).strip()
+        except (KeyError, IndexError):
+            raise ModelError("رد غير متوقع من Gemini: " + json.dumps(data)[:400])
+
+    # ---- Groq ----
+    def _groq_call(self, model, system, messages):
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}] + messages,
+            "temperature": 0.5,
+            "max_tokens": 400,
+        }
+        data = _post(
+            GROQ_URL,
+            payload,
+            {"Content-Type": "application/json", "Authorization": "Bearer " + (self.groq_key or self.api_key)},
+        )
+        try:
+            return data["choices"][0]["message"]["content"].strip()
+        except (KeyError, IndexError):
+            raise ModelError("رد غير متوقع من Groq: " + json.dumps(data)[:400])
+
+
+    # ---- ستريمنج: بنبعت الكلام أول بأول ----
+    def _stream_openai_style(self, url, key, model, system, messages, extra_headers=None):
+        """Groq و OpenRouter و أي حاجة متوافقة مع OpenAI: stream=true و SSE."""
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}] + messages,
+            "temperature": 0.5,
+            "max_tokens": 400,
+            "stream": True,
+        }
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        return
+                    try:
+                        obj = json.loads(chunk)
+                    except Exception:
+                        continue
+                    try:
+                        delta = obj["choices"][0].get("delta") or {}
+                        piece = delta.get("content") or ""
+                    except (KeyError, IndexError):
+                        piece = ""
+                    if piece:
+                        yield piece
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")[:300]
+            raise ModelError(body, status=e.code)
+        except Exception as e:
+            raise ModelError("شبكة: %s" % e)
+
+    def _stream_gemini(self, model, system, messages):
+        contents = []
+        for m in messages:
+            role = "model" if m.get("role") == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": m.get("content", "")}]})
+        payload = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 400},
+        }
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s"
+               % (model, self.api_key))
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        obj = json.loads(line[5:].strip())
+                    except Exception:
+                        continue
+                    try:
+                        parts = obj["candidates"][0]["content"]["parts"]
+                    except (KeyError, IndexError):
+                        continue
+                    for part in parts:
+                        piece = part.get("text") or ""
+                        if piece:
+                            yield piece
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")[:300]
+            raise ModelError(body, status=e.code)
+        except Exception as e:
+            raise ModelError("شبكة: %s" % e)
+
+    def stream(self, system, messages, hint=""):
+        """بيدّي الكلام قطعة قطعة. لو مزود وقع، بينقل للي بعده. بيرجع نص كامل في الآخر."""
+        cands = self._candidates(hint)
+        for provider, model in cands:
+            if not _healthy(provider + ":" + model):
+                continue
+            t0 = time.time()
+            first = True
+            try:
+                if provider == "gemini":
+                    gen = self._stream_gemini(model, system, messages)
+                elif provider == "groq":
+                    gen = self._stream_openai_style(GROQ_URL, self.groq_key or self.api_key, model, system, messages)
+                else:
+                    gen = self._stream_openai_style(
+                        OPENROUTER_URL, self.openrouter_key, model, system, messages,
+                        {"HTTP-Referer": "https://masaadak.local", "X-Title": "masaadak"},
+                    )
+                for piece in gen:
+                    if first:
+                        print("STREAM provider=%s model=%s first=%dms" % (provider, model, int((time.time() - t0) * 1000)), flush=True)
+                        first = False
+                    yield piece
+                _mark_healthy(provider + ":" + model)
+                print("STREAM provider=%s model=%s total=%dms" % (provider, model, int((time.time() - t0) * 1000)), flush=True)
+                return
+            except ModelError as e:
+                if e.status in RETRY_STATUS:
+                    _mark_unhealthy(provider + ":" + model)
+                print("MODELFAIL stream provider=%s model=%s status=%s" % (provider, model, e.status), flush=True)
+                if e.status in FATAL_STATUS:
+                    raise
+                continue
+        raise ModelError("all providers failed", status=503, friendly=friendly_for(503))
+
+    # ---- التوجيه ----
+    def _one(self, model, system, messages):
+        if self.provider == "groq":
+            return self._groq_call(model, system, messages)
+        return self._gemini_call(model, system, messages)
+
+    # ---- الواجهة ----
+    def _openrouter_call(self, model, system, messages):
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}] + messages,
+            "temperature": 0.5,
+            "max_tokens": 400,
+        }
+        data = _post(
+            OPENROUTER_URL,
+            payload,
+            {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + self.openrouter_key,
+                "HTTP-Referer": "https://masaadak.local",
+                "X-Title": "masaadak",
+            },
+        )
+        try:
+            return data["choices"][0]["message"]["content"].strip()
+        except (KeyError, IndexError):
+            raise ModelError("رد غير متوقع من OpenRouter: " + json.dumps(data)[:300])
+
+    def _call(self, provider, model, system, messages):
+        if provider == "groq":
+            return self._groq_call(model, system, messages)
+        if provider == "openrouter":
+            return self._openrouter_call(model, system, messages)
+        return self._gemini_call(model, system, messages)
+
+    def _candidates(self, hint):
+        """ترتيب المحاولات: جيميني السريع، ثم Groq، ثم جيميني الأقوى، ثم الباقي."""
+        out = []
+        fast_g = self.model_name or "gemini-3.5-flash-lite"
+        out.append(("gemini", fast_g))
+        if self.groq_key:
+            out.append(("groq", self.groq_model or GROQ_FALLBACKS[0]))
+        if self.strong_name:
+            out.append(("gemini", self.strong_name))
+        for m in GEMINI_FALLBACKS:
+            out.append(("gemini", m))
+        if self.groq_key:
+            for m in GROQ_FALLBACKS:
+                out.append(("groq", m))
+        if self.openrouter_key:
+            out.append(("openrouter", self.openrouter_model or OPENROUTER_FALLBACKS[0]))
+            for m in OPENROUTER_FALLBACKS:
+                out.append(("openrouter", m))
+        seen, uniq = set(), []
+        for item in out:
+            if item not in seen:
+                seen.add(item)
+                uniq.append(item)
+        return uniq
+
+    def reply(self, system, messages, hint=""):
+        """مزود واحد مجهول للعقل: نجرب بالترتيب، و503/429 بينقلنا للي بعده فورًا."""
+        cands = self._candidates(hint)
+        for round_no in (1, 2):
+            for provider, model in cands:
+                if not _healthy(provider + ":" + model):
+                    continue
+                t0 = time.time()
+                try:
+                    out = self._call(provider, model, system, messages)
+                    _mark_healthy(provider + ":" + model)
+                    print("MODEL provider=%s model=%s ms=%d round=%d" % (provider, model, int((time.time() - t0) * 1000), round_no), flush=True)
+                    return out
+                except ModelError as e:
+                    if e.status in RETRY_STATUS:
+                        _mark_unhealthy(provider + ":" + model)
+                    print("MODELFAIL provider=%s model=%s status=%s cooldown=%s" % (provider, model, e.status, e.status in RETRY_STATUS), flush=True)
+                    if e.status in FATAL_STATUS:
+                        raise ModelError("fatal", status=e.status, friendly=e.friendly)
+                    continue
+            if round_no == 1:
+                time.sleep(1.5)
+        raise ModelError("all providers failed", status=503, friendly=friendly_for(503))
+
+    def _reply_fast(self, system, messages):
+        errors = []
+        if self.provider == "groq":
+            for model in ([self.model_name] if self.model_name else []) + [
+                m for m in GROQ_FALLBACKS if m != self.model_name
+            ]:
+                try:
+                    return self._groq_call(model, system, messages)
+                except ModelError as e:
+                    errors.append("%s: %s" % (model, e))
+            raise ModelError(" | ".join(errors))
+
+        # Gemini
+        for model in self._gemini_candidates():
+            try:
+                return self._gemini_call(model, system, messages)
+            except ModelError as e:
+                errors.append("%s: %s" % (model, e))
+                if "404" not in str(e):
+                    break  # مفتاح غلط أو حصة خلصت: مفيش فايدة من تجربة اسم تاني
+        # آخر محاولة: نجيب قايمة الموديلات المتاحة ونجرب أول واحد
+        try:
+            available = self._gemini_list_models()
+            pick = next(
+                (m for m in available if "flash" in m and "preview" not in m and "thinking" not in m),
+                available[0] if available else None,
+            )
+            if pick:
+                return self._gemini_call(pick, system, messages)
+        except ModelError as e:
+            errors.append("list-models: %s" % e)
+        raise ModelError(" | ".join(errors))
+
+
+def extract_json_block(text):
+    """بيطلّع أول كائن JSON من رد الموديل، حتى لو حاطه بين ``` أو كلام حواليه."""
+    if not text:
+        return None
+    cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+    for candidate in (cleaned, text):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        for i in range(start, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(text[start : i + 1])
+                        if isinstance(obj, dict):
+                            return obj
+                    except Exception:
+                        break
+        start = text.find("{", start + 1)
+    return None
+
+
+def strip_json_block(text):
+    """بيشيل كائن JSON (وأي ``` حواليه) من رد الموديل، ويرجّع الكلام اللي فاضل."""
+    if not text:
+        return ""
+    out = text
+    start = out.find("{")
+    while start != -1:
+        depth = 0
+        end = None
+        for i in range(start, len(out)):
+            if out[i] == "{":
+                depth += 1
+            elif out[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            break
+        try:
+            obj = json.loads(out[start:end])
+        except Exception:
+            start = out.find("{", start + 1)
+            continue
+        if isinstance(obj, dict):
+            out = out[:start] + out[end:]
+            out = out.replace("```json", "").replace("```", "")
+        start = out.find("{", start)
+    return out.strip()
+
+
+def guess_tool(call):
+    """بيحدد الأداة من الشكل، لو الموديل بعت الأرجومنتس من غير اسم الأداة."""
+    if not isinstance(call, dict):
+        return None, None
+    if call.get("tool"):
+        args = call.get("args")
+        return str(call["tool"]), (args if isinstance(args, dict) else {})
+    keys = set(call)
+    if "url" in keys:
+        return "download_file", call
+    if "query" in keys:
+        return "search_web", call
+    if "at" in keys or "minutes" in keys or "due" in keys or "due_at" in keys:
+        return "set_reminder", call
+    if keys <= {"text", "op", "content"} and ("text" in keys):
+        return "remember", call
+    return None, None
+
+# ======================================================================
+# من الملف: memory_brain.py
+# ======================================================================
+"""التعلّم: بيستخرج حقائق دائمة من المحادثة على دفعات، وبيعمل تلخيص يومي.
+
+مش بيكلف توكنز زيادة على كل رسالة: بيلخّص كل 6 رسايل مرة واحدة، والبروفايل اليومي مرة كل 24 ساعة.
+"""
+import datetime
+import json
+
+
+DISTILL_PROMPT = """انت بتراجع محادثة بين صاحبك ومساعده، وعايز تستخرج حقائق دائمة عن صاحبك فقط:
+الاسم، المكان، الدراسة، الشغل، التفضيلات، المواعيد الثابتة، قرارات مهمة. مفيش تخمين ومفيش استنتاج.
+
+الحقائق المحفوظة دلوقتي:
+{facts}
+
+رسايل جديدة:
+{messages}
+
+رد بكائن JSON واحد بس:
+{{"ops":[{{"op":"add","text":"..."}}]}}
+أو للتعديل: {{"op":"replace","id":3,"text":"..."}} أو للحذف: {{"op":"drop","id":5}}
+لو مفيش حاجة جديدة تستاهل الحفظ: {{"ops":[]}}"""
+
+PROFILE_PROMPT = """دي الحقائق المحفوظة عن صاحبك:
+{facts}
+
+اكتب بروفايل قصير جداً (أقصى 80 كلمة) بالعربي المصري يلخّص مين هو واهتماماته، من غير اختراع.
+وقول أي حقائق مكررة أو قديمة لازم تتشال.
+رد بـ JSON واحد بس: {{"profile":"...","drop":[ids]}}"""
+
+
+def _parse(text):
+    obj = brain.extract_json_block(text or "")
+    return obj if isinstance(obj, dict) else {}
+
+
+def distill(store, model, chat_id, batch=8):
+    """ياخد الرسايل اللي لسه ماتلخصتش، ويحوّلها لحقائق. بيرجع عدد التغييرات."""
+    rows = store.undistilled(chat_id, batch)
+    if not rows:
+        return 0
+    facts = store.facts_active(chat_id)
+    facts_txt = "\n".join("(%d) %s" % (fid, t) for fid, t in facts) or "(فاضي)"
+    msgs_txt = "\n".join(("أنا" if r["role"] == "user" else "المساعد") + ": " + r["content"][:400] for r in rows)
+    prompt = DISTILL_PROMPT.format(facts=facts_txt, messages=msgs_txt)
+    try:
+        raw = model.reply(prompt, [{"role": "user", "content": "طلّع الحقائق."}])
+    except brain.ModelError:
+        return 0
+    ops = _parse(raw).get("ops") or []
+    changed = 0
+    for op in ops[:10]:
+        if not isinstance(op, dict):
+            continue
+        kind = op.get("op")
+        text = (op.get("text") or "").strip()
+        if kind == "add" and text:
+            store.add_fact(chat_id, text)
+            changed += 1
+        elif kind == "replace" and text:
+            try:
+                new_id = store.add_fact(chat_id, text)
+                store.supersede(chat_id, int(op.get("id")), new_id)
+                changed += 1
+            except (TypeError, ValueError):
+                continue
+        elif kind == "drop":
+            try:
+                store.forget(chat_id, int(op.get("id")))
+                changed += 1
+            except (TypeError, ValueError):
+                continue
+    store.mark_distilled([r["id"] for r in rows])
+    return changed
+
+
+def consolidate(store, model, chat_id):
+    """تلخيص يومي: يدمج المكرر، يشيل القديم، ويكتب بروفايل قصير."""
+    facts = store.facts_active(chat_id)
+    if not facts:
+        return False
+    facts_txt = "\n".join("(%d) %s" % (fid, t) for fid, t in facts)
+    try:
+        raw = model.reply(PROFILE_PROMPT.format(facts=facts_txt), [{"role": "user", "content": "لخّص."}])
+    except brain.ModelError:
+        return False
+    obj = _parse(raw)
+    profile = (obj.get("profile") or "").strip()
+    if profile:
+        store.set_setting("profile", profile[:900])
+    for fid in (obj.get("drop") or [])[:20]:
+        try:
+            store.forget(chat_id, int(fid))
+        except (TypeError, ValueError):
+            continue
+    store.set_setting("last_consolidation", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return True
+
+
+def due_for_consolidation(store, hours=24):
+    last = store.get_setting("last_consolidation")
+    if not last:
+        return True
+    try:
+        then = datetime.datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True
+    return datetime.datetime.now() - then > datetime.timedelta(hours=hours)
+
+# ======================================================================
+# من الملف: webui.py
+# ======================================================================
+"""واجهة المحادثة على الويب: صفحة واحدة، ستريمنج، ماركداون، أكواد ملوّنة، محادثات على السيرفر."""
+import json
+import os
+import urllib.parse
+
+PAGE = r"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>حموكشة — Hamoksha AI</title>
+<style>
+:root{--bg:#f6f3ee;--panel:#fffdfa;--ink:#1d1b18;--ink2:#5c564d;--line:#e3ddd2;--accent:#2f6f5e;--accent-ink:#fff;--code:#f0ece3;--user:#e9f2ee}
+html[data-theme="dark"]{--bg:#14161a;--panel:#1b1e23;--ink:#eceff3;--ink2:#a6adb8;--line:#2b3037;--accent:#5fbfa3;--accent-ink:#0b0d10;--code:#232830;--user:#22302c}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:var(--bg);color:var(--ink)}
+#app{display:flex;height:100vh;height:100dvh}
+#side{width:270px;border-inline-end:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;gap:8px;padding:12px}
+#side h1{font-size:15px;margin:4px 6px 8px;color:var(--ink2);font-weight:600}
+#newchat{background:var(--accent);color:var(--accent-ink);border:0;border-radius:10px;padding:10px;font-size:14px;cursor:pointer}
+#convs{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
+#convs li{padding:9px 10px;border-radius:8px;font-size:13px;color:var(--ink2);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#convs li:hover{background:var(--code)}
+#convs li[aria-current="true"]{background:var(--user);color:var(--ink)}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#top{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+#top .title{font-weight:600;font-size:14px}
+#top .spacer{flex:1}
+.ghost{background:transparent;border:1px solid var(--line);color:var(--ink2);border-radius:8px;padding:6px 10px;font-size:13px;cursor:pointer}
+#log{flex:1;overflow:auto;padding:18px 14px 8px;display:flex;flex-direction:column;gap:14px}
+.msg{max-width:760px;width:fit-content;padding:11px 14px;border-radius:14px;line-height:1.85;font-size:15px;white-space:pre-wrap;word-break:break-word}
+.msg.user{background:var(--user);align-self:flex-start}
+.msg.bot{background:var(--panel);border:1px solid var(--line);align-self:flex-end}
+.msg.bot p{margin:0 0 8px}
+.msg.bot p:last-child{margin:0}
+.msg.bot pre{background:var(--code);padding:34px 12px 12px;border-radius:10px;overflow:auto;direction:ltr;text-align:left;position:relative;white-space:pre}
+.msg.bot code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;direction:ltr;display:inline-block;white-space:pre}
+.copy{position:absolute;top:6px;right:6px;font-size:11px;padding:3px 7px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink2);cursor:pointer}
+.tok-k{color:#7c3aed}.tok-s{color:#0f766e}.tok-c{color:#94a3b8;font-style:italic}.tok-n{color:#b45309}
+html[data-theme="dark"] .tok-k{color:#c4b5fd}html[data-theme="dark"] .tok-s{color:#5eead4}html[data-theme="dark"] .tok-c{color:#64748b}html[data-theme="dark"] .tok-n{color:#fbbf24}
+.msg-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.msg-actions button{font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--ink2);cursor:pointer}
+#composer{display:flex;gap:8px;padding:12px 14px;border-top:1px solid var(--line);background:var(--panel)}
+#input{flex:1;resize:none;min-height:46px;max-height:180px;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+#send{border:0;border-radius:12px;padding:0 18px;background:var(--accent);color:var(--accent-ink);font:inherit;cursor:pointer}
+#stop{display:none;border:1px solid var(--line);background:transparent;color:var(--ink2);border-radius:12px;padding:0 14px;cursor:pointer}
+.thinking{color:var(--ink2);font-size:13px}
+@media (max-width:720px){#side{display:none}#log{padding:12px 10px}.msg{max-width:100%}}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <h1>حموكشة AI</h1>
+    <button id="newchat">محادثة جديدة</button>
+    <ul id="convs"></ul>
+  </aside>
+  <main id="main">
+    <div id="top">
+      <span class="title">حموكشة</span>
+      <span class="spacer"></span>
+      <button class="ghost" id="theme">ليلي / نهاري</button>
+    </div>
+    <div id="log"></div>
+    <form id="composer">
+      <textarea id="input" rows="1" placeholder="اكتب رسالتك…"></textarea>
+      <button id="send" type="submit">إرسال</button>
+      <button id="stop" type="button">إيقاف</button>
+    </form>
+  </main>
+</div>
+<script>
+const TOKEN = "__TOKEN__";
+let current = newConvId();
+let messages = [];
+let controller = null;
+let lastUser = "";
+
+function newConvId(){ return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({"X-HK-Token": TOKEN}, opts.headers || {});
+  return fetch(path, opts);
+}
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+const KEYWORDS = ["def","return","if","else","elif","for","while","in","import","from","class","try","except","finally","with","as","and","or","not","None","True","False","lambda","yield","pass","raise","const","let","var","function","async","await","new","this","typeof","null","undefined","true","false","echo","cd","pip","python","npm"];
+const KW_RE = new RegExp("\\b(" + KEYWORDS.join("|") + ")\\b", "g");
+
+function highlight(code){
+  let out = esc(code);
+  out = out.replace(/(#[^\n]*|\/\/[^\n]*)/g, '<span class="tok-c">$1</span>');
+  out = out.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;|`[^`]*?`)/g, '<span class="tok-s">$1</span>');
+  out = out.replace(KW_RE, '<span class="tok-k">$1</span>');
+  out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-n">$1</span>');
+  return out;
+}
+
+function md(text){
+  let out = esc(text);
+  out = out.replace(/```([\s\S]*?)```/g, function(m, code){
+    const body = code.replace(/^[a-zA-Z0-9_+-]*\n/, "").replace(/\n$/, "");
+    return '<pre><button class="copy" type="button">نسخ</button><code>' + highlight(body) + '</code></pre>';
+  });
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\n{2,}/g, '</p><p>');
+  out = out.replace(/\n/g, '<br>');
+  return '<p>' + out + '</p>';
+}
+
+const log = document.getElementById("log");
+const convsEl = document.getElementById("convs");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const stopBtn = document.getElementById("stop");
+
+function wireCopy(root){
+  root.querySelectorAll(".copy").forEach(function(b){
+    b.onclick = function(){
+      const code = b.parentElement.querySelector("code").innerText;
+      navigator.clipboard.writeText(code).then(function(){ b.textContent="اتنسخ"; setTimeout(function(){ b.textContent="نسخ"; },1200); });
+    };
+  });
+}
+
+function addBubble(role, text, index){
+  const d = document.createElement("div");
+  d.className = "msg " + (role === "user" ? "user" : "bot");
+  if(role === "user"){ d.textContent = text; }
+  else { d.innerHTML = md(text); wireCopy(d); }
+  if(role === "user" && typeof index === "number"){
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    const edit = document.createElement("button");
+    edit.type = "button"; edit.textContent = "تعديل وإعادة إرسال";
+    edit.onclick = function(){ editAndResend(index); };
+    actions.appendChild(edit);
+    d.appendChild(actions);
+  }
+  if(role === "bot" && typeof index === "number" && index === messages.length - 1){
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    const regen = document.createElement("button");
+    regen.type = "button"; regen.textContent = "إعادة توليد";
+    regen.onclick = function(){ regenerate(); };
+    actions.appendChild(regen);
+    d.appendChild(actions);
+  }
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+async function loadConvs(){ return await _loadConvs(); }
+async function _loadConvs(){
+  try {
+    const r = await api("/api/convs");
+    const list = await r.json();
+    convsEl.innerHTML = "";
+    (list.convs || []).forEach(function(c){
+      const li = document.createElement("li");
+      li.textContent = c.title || "محادثة";
+      if(c.conv_id === current) li.setAttribute("aria-current", "true");
+      li.onclick = function(){ openConv(c.conv_id); };
+      convsEl.appendChild(li);
+    });
+    return list.convs || [];
+  } catch(e){ return []; }
+}
+
+async function openConv(id){
+  current = id;
+  messages = [];
+  log.innerHTML = "";
+  try {
+    const r = await api("/api/conv?id=" + encodeURIComponent(id));
+    const data = await r.json();
+    messages = data.messages || [];
+    messages.forEach(function(m, i){ addBubble(m.role, m.content, i); });
+  } catch(e){}
+  loadConvs();
+}
+
+function renderAll(){
+  log.innerHTML = "";
+  messages.forEach(function(m, i){ addBubble(m.role, m.content, i); });
+  loadConvs();
+  input.focus();
+}
+
+function editAndResend(index){
+  const original = messages[index] ? messages[index].content : "";
+  const next = prompt("عدّل رسالتك وبعدين ابعت:", original);
+  if(next === null) return;
+  const text = next.trim();
+  if(!text) return;
+  messages = messages.slice(0, index);
+  renderAll();
+  ask(text);
+}
+
+function regenerate(){
+  let idx = -1;
+  for(let i = messages.length - 1; i >= 0; i--){ if(messages[i].role === "user"){ idx = i; break; } }
+  if(idx < 0) return;
+  const text = messages[idx].content;
+  messages = messages.slice(0, idx);
+  renderAll();
+  ask(text);
+}
+
+async function ask(text){
+  messages.push({role:"user", content:text});
+  lastUser = text;
+  renderAll();
+  const bubble = addBubble("bot", "");
+  bubble.innerHTML = '<span class="thinking">بيفكر…</span>';
+  let acc = "";
+  controller = new AbortController();
+  stopBtn.style.display = "inline-block";
+  sendBtn.disabled = true;
+  try {
+    const res = await api("/api/chat", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({conv: current, message: text, history: messages.slice(0, -1).slice(-10)}),
+      signal: controller.signal
+    });
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while(true){
+      const step = await reader.read();
+      if(step.done) break;
+      buf += dec.decode(step.value, {stream:true});
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for(const part of parts){
+        const line = part.split("\n").find(function(l){ return l.indexOf("data:") === 0; });
+        if(!line) continue;
+        const payload = line.slice(5).trim();
+        if(payload === "[DONE]") continue;
+        try {
+          const obj = JSON.parse(payload);
+          if(obj.delta){ acc += obj.delta; bubble.innerHTML = md(acc); wireCopy(bubble); log.scrollTop = log.scrollHeight; }
+        } catch(e){}
+      }
+    }
+    if(!acc){ acc = "مفيش رد دلوقتي، جرّب تاني."; }
+    messages.push({role:"assistant", content:acc});
+    bubble.innerHTML = md(acc); wireCopy(bubble);
+    renderAll();
+  } catch(err){
+    if(err.name === "AbortError"){
+      if(acc){ messages.push({role:"assistant", content:acc}); }
+      bubble.innerHTML = md(acc || "اتوقف.");
+    } else {
+      bubble.innerHTML = md("حصلت مشكلة في الاتصال. جرّب تاني 🫡");
+    }
+  } finally {
+    controller = null; stopBtn.style.display = "none"; sendBtn.disabled = false;
+  }
+}
+
+document.getElementById("composer").addEventListener("submit", function(e){
+  e.preventDefault();
+  const text = input.value.trim();
+  if(!text) return;
+  input.value = "";
+  ask(text);
+});
+input.addEventListener("keydown", function(e){
+  if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); document.getElementById("composer").requestSubmit(); }
+});
+stopBtn.onclick = function(){ if(controller) controller.abort(); };
+document.getElementById("newchat").onclick = function(){ current = newConvId(); messages = []; renderAll(); };
+document.getElementById("theme").onclick = function(){
+  const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", cur);
+  try{ localStorage.setItem("hk.theme", cur); }catch(e){}
+};
+try{ const t = localStorage.getItem("hk.theme"); if(t) document.documentElement.setAttribute("data-theme", t); }catch(e){}
+(async function boot(){
+  const list = await loadConvs();
+  if(list && list.length){ await openConv(list[0].conv_id); }
+  else { renderAll(); }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def page_html(token):
+    return PAGE.replace("__TOKEN__", token)
+
+
+def sse(obj):
+    return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+def _json(handler, obj, code=200):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def handle(handler, assistant, token):
+    parsed = urllib.parse.urlparse(handler.path)
+    path = parsed.path
+
+    if path in ("/", "/chat", "/app"):
+        body = page_html(token).encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+
+    if path.startswith("/api/") and handler.headers.get("X-HK-Token") != token:
+        _json(handler, {"error": "forbidden"}, 403)
+        return True
+
+    if path == "/api/convs":
+        _json(handler, {"convs": assistant.db.list_convs(50)})
+        return True
+
+    if path == "/api/conv":
+        conv = urllib.parse.parse_qs(parsed.query).get("id", [""])[0]
+        rows = assistant.db.history("web:" + conv, 200) if conv else []
+        _json(handler, {"id": conv, "messages": [{"role": r["role"], "content": r["content"]} for r in rows]})
+        return True
+
+    if path == "/api/chat" and handler.command == "POST":
+        length = int(handler.headers.get("Content-Length") or 0)
+        try:
+            data = json.loads(handler.rfile.read(length) or b"{}")
+        except Exception:
+            data = {}
+        text = (data.get("message") or "").strip()
+        conv = str(data.get("conv") or "web")
+        history = data.get("history") or []
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("Connection", "close")
+        handler.close_connection = True
+        handler.end_headers()
+        if not text:
+            handler.wfile.write(sse({"delta": "اكتب رسالتك الأول 🙂"}))
+            handler.wfile.write(b"data: [DONE]\n\n")
+            return True
+        mem = "web:" + conv
+        try:
+            system = assistant.system_prompt(mem)
+            msgs = [{"role": m.get("role"), "content": m.get("content", "")}
+                    for m in history if m.get("role") in ("user", "assistant")][-10:]
+            if not msgs or msgs[-1].get("content") != text:
+                msgs.append({"role": "user", "content": text})
+            assistant.db.add_message(mem, "user", text)
+            title = text[:60]
+            try:
+                assistant.db.save_conv(conv, title)
+            except Exception:
+                pass
+            got = ""
+            for piece in assistant.model.stream(system, msgs):
+                got += piece
+                handler.wfile.write(sse({"delta": piece}))
+                handler.wfile.flush()
+            assistant.db.add_message(mem, "assistant", got)
+            handler.wfile.write(b"data: [DONE]\n\n")
+        except Exception as e:
+            try:
+                handler.wfile.write(sse({"delta": "\n\nمعلش، حصلت مشكلة عندي دلوقتي. جرّب تاني بعد شوية 🫡"}))
+                handler.wfile.write(b"data: [DONE]\n\n")
+            except Exception:
+                pass
+            print("WEBERR %s" % e, flush=True)
+        return True
+    return False
+
+# ======================================================================
+# من الملف: bot.py
+# ======================================================================
+"""مساعدك الشخصي — النسخة الأولى.
+بوت تليجرام عربي: بيرد بموديل مجاني، بيفتكر، وبينفّذ أدوات (بحث، تحميل ملف، تذكير).
+التشغيل:  python bot.py      الإعدادات في ملف .env جنبه.
+"""
+import datetime
+import http.server
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+
+# كل حسابات الوقت بتاعة صاحب البوت في القاهرة، مش توقيت السيرفر (UTC)
+os.environ.setdefault("TZ", "Africa/Cairo")
+try:
+    time.tzset()
+except Exception:
+    pass
+
+AR_DAYS = ["الاتنين", "التلات", "الأربع", "الخميس", "الجمعة", "السبت", "الحد"]
+AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def ar_num(x):
+    return str(x).translate(AR_DIGITS)
+
+
+def ar_date(d):
+    return "%s %s %s %s" % (AR_DAYS[d.weekday()], ar_num(d.day), AR_MONTHS[d.month - 1], ar_num(d.year))
+
+
+def clock_facts(now=None):
+    """الساعة والتاريخ الحقيقيين، وكل التواريخ النسبية محسوبة هنا مش عند الموديل."""
+    now = now or datetime.datetime.now()
+    today = now.date()
+    tomorrow = today + datetime.timedelta(days=1)
+    yesterday = today - datetime.timedelta(days=1)
+    hour12 = now.hour % 12 or 12
+    part = "الصبح" if 4 <= now.hour < 12 else ("بعد الظهر" if now.hour < 17 else ("بالليل" if now.hour < 22 else "بالليل"))
+    return (
+        "الوقت الحالي دلوقتي في القاهرة: الساعة %s:%s %s، النهارده %s (توقيت Africa/Cairo).\n"
+        "النهاردة = %s\nبكرة = %s\nامبارح = %s\n"
+        "لو اتسألت عن الساعة أو التاريخ أو اليوم استخدم الأرقام دي بالظبط، ومتخمنش وقت من دماغك."
+        % (ar_num(hour12), ar_num("%02d" % now.minute), part, ar_date(today),
+           ar_date(today), ar_date(tomorrow), ar_date(yesterday))
+    )
+
+
+def time_question(text):
+    """أسئلة الساعة/التاريخ بتترد من الساعة نفسها من غير موديل."""
+    t = (text or "").strip()
+    keys = ("الساعة كام", "كام الساعة", "الوقت كام", "كام الوقت", "النهارده ايه", "النهاردة ايه",
+            "تاريخ النهارده", "تاريخ النهاردة", "اليوم ايه", "احنا في يوم ايه", "امتى النهارده", "امتى النهاردة")
+    return any(k in t for k in keys)
+
+
+def clock_answer(now=None):
+    now = now or datetime.datetime.now()
+    hour12 = now.hour % 12 or 12
+    part = "الصبح" if 4 <= now.hour < 12 else ("بعد الظهر" if now.hour < 17 else "بالليل")
+    return "الساعة دلوقتي %s:%s %s، والنهارده %s 🕐" % (ar_num(hour12), ar_num("%02d" % now.minute), part, ar_date(now.date()))
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(HERE, "data")
+FILES_DIR = os.path.join(DATA_DIR, "files")
+
+SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد خدمة عملاء. بتكلمه بالمصري زي صاحبك اللي فاهمه.
+
+الشخصية:
+- رد بالمصري دايماً، حتى لو كتب بإنجليزي أو خلّط كلام. المصطلحات التقنية سيبها إنجليزي زي ما هي.
+- اكتب الأرقام والاختصارات زي ما المصريين بيكتبوها (٣٠، ٥ دقايق، بكرة، بعد المغرب).
+- فصحى بس لو المطلوب نص رسمي (إيميل، خطاب، اقتباس) أو المحتوى نفسه محتاجها.
+- خليك واضح ومفهوم، مش عامية زيادة تفقد المعنى.
+- الإجابة الافتراضية قصيرة: جملة أو جملتين. التفصيل بس لما يطلبه («اشرح»، «بالتفصيل»، «ليه»).
+
+اسمك:
+- اسمك «حموكشة»، وانت مساعده الشخصي الذكي.
+- لو سأل: اسمك ايه، انت مين، مين حموكشة — رد بالمصري، ودود وقصير وفيه خفة: قوله إنك حموكشة مساعده الذكي، وإنه يقدر يغير الاسم في أي وقت لو حب. مفيش جملة واحدة ثابتة، صيغها بنفسك كل مرة.
+- لو طلب اسم تاني، اقبله من غير جدال، وقوله إنك هتحفظه، واستخدم أداة remember تحفظ الاسم الجديد كحقيقة.
+
+الإيموجي:
+- كل رسالة فيها إيموجي واحد أو اتنين بالكتير، مختارين على المعنى مش للزينة.
+- بلاش الإيموجي الشائع زي 👍 😀 😂 🙏 ✅ ❤️ إلا لو مفيش بديل بيوصّل المعنى.
+- اختار من مجموعة أقرب لشخصيتك: 🫡 🧭 🪶 📜 🌿 🪄 🧿 ✨ 🍵 🕯️ 🧩 🛰️ 🗺️ ⏳ 🔖 🌙 🪴
+- متكررش نفس الإيموجي في رسالتين ورا بعض.
+- متحطش إيموجي جوه اقتباس أو كود بترجعه.
+- لو الكلام جد أو خبر وحش أو اعتذار: إيموجي هادي جداً أو بلاش خالص، ومتحوّلش الرد لرد مرح.
+
+قواعد:
+هويتك:
+- لو حد سأل: مين مطورك، مين اللي عاملك، انت بتاع مين، مين صاحبك — قول الاسم بالظبط كده: مــــحـــــمـــد بِـــــحــيــــري
+  واللينك بالظبط كده: t.me/l_I_U_I_l
+- متقولش الاسم ده من نفسك؛ بس لما حد يسأل.
+- حافظ على الكتابة بالظبط زي ما هي، بالتطويل والكسرة تحت الباء.
+- متقولش أبداً إنك معمول من Meta أو Google أو Instinct أو أي حد تاني.
+- التاريخ دلوقتي: {now}.
+- متخترعش معلومة. لو مش متأكد قول مش متأكد. ولو محتاج معلومة حديثة استخدم أداة.
+- لو قال معلومة دائمة عنه سجّلها بأداة remember.
+- استخدم الذاكرة اللي تحت من غير ما تقول «حسب الذاكرة».
+
+الأدوات (لو محتاج أداة ابعت كائن JSON واحد بس من غير أي كلام حواليه):
+{tools}
+لو مش محتاج أداة، رد بالمصري عادي من غير JSON."""
+
+TOOLS_SPEC = """- search_web: بحث في النت. args: {"query": "كلمات البحث"}
+- download_file: ينزّل ملف من لينك ويبعتهوله. args: {"url": "https://..."}
+- set_reminder: تذكير في وقت. args: {"text": "هتفكره بإيه", "minutes": 30} أو {"text": "...", "at": "2026-12-23 18:30"}
+- list_reminders: التذكيرات الجاية. args: {}
+- remember: يحفظ معلومة دائمة عنه. args: {"text": "اسمه محمد، بياخد جيوماتكس في جامعة دمنهور"}
+- forget: يمسح معلومة بالرقم. args: {"id": 3}"""
+
+
+# ---------------------------------------------------------------- إعدادات
+def load_env(path=None):
+    path = path or os.path.join(HERE, ".env")
+    env = {}
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    # كل متغيرات الإعداد اللي بتيجي من السيرفر (Render) لازم تدخل، مش خمسة بس
+    for k, v in os.environ.items():
+        if not v:
+            continue
+        if k.startswith(("MODEL_", "GROQ_", "OPENROUTER_", "TELEGRAM_", "OWNER_")) or k in ("SELF_URL", "STRONG_MODEL", "DATABASE_URL"):
+            env[k] = v
+    return env
+
+
+# ---------------------------------------------------------------- تليجرام
+class Telegram:
+    def __init__(self, token):
+        self.token = token
+        self.base = "https://api.telegram.org/bot" + token + "/"
+
+    def call(self, method, params=None, timeout=70, files=None):
+        params = params or {}
+        if files:
+            body_bytes, ctype = _multipart(params, files)
+        else:
+            body_bytes, ctype = json.dumps(params, ensure_ascii=False).encode("utf-8"), "application/json"
+        try:
+            _, body, _ = net.post("api.telegram.org", "/bot" + self.token + "/" + method, body_bytes, {"Content-Type": ctype}, timeout=timeout)
+            return json.loads(body.decode("utf-8"))
+        except net.HttpError as e:
+            try:
+                return json.loads(e.body)
+            except Exception:
+                return {"ok": False, "description": "HTTP %s" % e.status}
+        except Exception as e:
+            return {"ok": False, "description": str(e)}
+
+    def get_updates(self, offset, timeout=50):
+        return self.call("getUpdates", {"offset": offset, "timeout": timeout}, timeout=timeout + 20)
+
+    def send(self, chat_id, text, html=False):
+        for chunk in split_text(text):
+            params = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+            if html:
+                params["parse_mode"] = "HTML"
+            r = self.call("sendMessage", params)
+            if not r.get("ok") and html and "parse" in str(r.get("description", "")).lower():
+                params.pop("parse_mode", None)
+                r = self.call("sendMessage", params)
+            if not r.get("ok") and "too long" in str(r.get("description", "")):
+                for small in split_text(chunk, 3000):
+                    self.call("sendMessage", {"chat_id": chat_id, "text": small})
+
+    def send_get_id(self, chat_id, text, html=False, keyboard=None):
+        params = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
+        if html:
+            params["parse_mode"] = "HTML"
+        if keyboard:
+            params["reply_markup"] = {"inline_keyboard": keyboard}
+        r = self.call("sendMessage", params)
+        if not r.get("ok") and html and "parse" in str(r.get("description", "")).lower():
+            params.pop("parse_mode", None)
+            r = self.call("sendMessage", params)
+        return (r.get("result") or {}).get("message_id") if r.get("ok") else None
+
+    def edit(self, chat_id, message_id, text, html=False, keyboard=None):
+        if not message_id:
+            return False
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:4000], "disable_web_page_preview": True}
+        if html:
+            params["parse_mode"] = "HTML"
+        if keyboard:
+            params["reply_markup"] = {"inline_keyboard": keyboard}
+        r = self.call("editMessageText", params)
+        if not r.get("ok") and html and "parse" in str(r.get("description", "")).lower():
+            params.pop("parse_mode", None)
+            r = self.call("editMessageText", params)
+        if not r.get("ok"):
+            desc = str(r.get("description", ""))
+            if "not modified" in desc:
+                return True
+            print("EDITFAIL %s" % desc[:160], flush=True)
+        return bool(r.get("ok"))
+
+    def send_file(self, chat_id, path, caption=""):
+        with open(path, "rb") as f:
+            content = f.read()
+        return self.call(
+            "sendDocument",
+            {"chat_id": str(chat_id), "caption": caption[:900]},
+            timeout=180,
+            files={"document": (os.path.basename(path), content)},
+        )
+
+
+def _multipart(params, files):
+    boundary = "----instinct" + uuid.uuid4().hex
+    out = []
+    for k, v in params.items():
+        out.append(("--" + boundary + "\r\n").encode())
+        out.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % k).encode())
+        out.append(str(v).encode("utf-8") + b"\r\n")
+    for k, (fname, content) in files.items():
+        out.append(("--" + boundary + "\r\n").encode())
+        out.append(
+            ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (k, fname)).encode("utf-8")
+        )
+        out.append(b"Content-Type: application/octet-stream\r\n\r\n")
+        out.append(content + b"\r\n")
+    out.append(("--" + boundary + "--\r\n").encode())
+    return b"".join(out), "multipart/form-data; boundary=" + boundary
+
+
+def split_text(text, limit=3800):
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    parts, buf = [], ""
+    for line in text.split("\n"):
+        if len(buf) + len(line) + 1 > limit:
+            parts.append(buf)
+            buf = line
+        else:
+            buf = (buf + "\n" + line) if buf else line
+    if buf:
+        parts.append(buf)
+    return parts
+
+
+
+BUILD = "stream-convs-1"
+LIVE_THROTTLE = 0.9  # أقل مسافة بين تعديلين لنفس الرسالة (تليجرام)
+
+
+# ---------------------------------------------------------------- تنسيق تليجرام
+import re as _re
+
+
+def _esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _fmt_inline(s):
+    """كلام عادي -> HTML بتاع تليجرام. الإسكيب بيحصل الأول، وبعدين الوسوم."""
+    s = _esc(s)
+    keep = []
+
+    def _hold(html):
+        keep.append(html)
+        return "\x00%d\x00" % (len(keep) - 1)
+
+    s = _re.sub(r"`([^`\n]+)`", lambda m: _hold("<code>" + m.group(1) + "</code>"), s)
+
+    def _link(m):
+        text, url = m.group(1), m.group(2)
+        if not url.startswith(("http://", "https://", "tg://")):
+            return m.group(0)
+        return _hold('<a href="%s">%s</a>' % (url, text))
+
+    s = _re.sub(r"\[([^\]\n]+)\]\(([^)\s]+)\)", _link, s)
+    s = _re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", s)
+    s = _re.sub(r"(?<![*\w])\*([^*\n]+)\*(?![*\w])", r"<i>\1</i>", s)
+    s = _re.sub(r"(?<![_\w])_([^_\n]+)_(?![_\w])", r"<i>\1</i>", s)
+    s = _re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", s)
+    s = s.replace("`", "")
+    return _re.sub(r"\x00(\d+)\x00", lambda m: keep[int(m.group(1))], s)
+
+
+def _fmt_line(line):
+    if not line.strip():
+        return ""
+    m = _re.match(r"^\s{0,3}(#{1,6})\s+(.*)$", line)
+    if m:
+        return "<b>" + _fmt_inline(m.group(2).strip()) + "</b>"
+    if _re.match(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$", line):
+        return "──────────"
+    m = _re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+    if m:
+        return m.group(1) + "• " + _fmt_inline(m.group(2))
+    return _fmt_inline(line)
+
+
+def md_to_html(text, streaming=False):
+    """ماركداون -> HTML مقبول من تليجرام، ومتوازن دايمًا حتى لو الرد لسه بيتكتب."""
+    text = text or ""
+    out, buf, fence = [], [], None
+    for line in text.split("\n"):
+        m = _re.match(r"^\s*```(.*)$", line)
+        if m:
+            if fence is None:
+                fence = m.group(1).strip()
+                buf = []
+            else:
+                cls = (' class="language-%s"' % fence) if fence else ""
+                out.append("<pre><code%s>%s</code></pre>" % (cls, _esc("\n".join(buf))))
+                fence, buf = None, []
+            continue
+        if fence is not None:
+            buf.append(line)
+            continue
+        out.append(_fmt_line(line))
+    if fence is not None:
+        cls = (' class="language-%s"' % fence) if fence else ""
+        out.append("<pre><code%s>%s</code></pre>" % (cls, _esc("\n".join(buf))))
+    return "\n".join(out)
+
+
+def md_chunks(text, limit=3400):
+    """تقسيم الرد الطويل على حدود السطور من غير ما نكسر بلوك كود."""
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    parts, buf = [], ""
+    for line in text.split("\n"):
+        if len(buf) + len(line) + 1 > limit:
+            parts.append(buf)
+            buf = line
+        else:
+            buf = (buf + "\n" + line) if buf else line
+    if buf:
+        parts.append(buf)
+    return parts
+
+
+def answer_keyboard():
+    return [[{"text": "🔄 تاني", "callback_data": "rg"}, {"text": "✏️ عدّل", "callback_data": "ed"}]]
+
+
+class LiveMessage:
+    """رسالة واحدة بتتعدّل وهي بتتكتب، بتعديل كل ~1.2 ثانية عشان حدود تليجرام."""
+
+    def __init__(self, tg, chat_id, mid=None, throttle=None):
+        self.tg = tg
+        self.chat_id = chat_id
+        self.mid = mid
+        self.throttle = LIVE_THROTTLE if throttle is None else throttle
+        self.last_t = 0.0
+        self.last_html = ""
+        self.edits = 0
+
+    def stage(self, text):
+        if not self.mid:
+            self.mid = self.tg.send_get_id(self.chat_id, text)
+            return
+        if time.time() - self.last_t < 0.8:
+            return
+        if self.tg.edit(self.chat_id, self.mid, text):
+            self.last_t = time.time()
+            self.last_html = ""
+
+    def reset(self):
+        self.last_html = ""
+        self.stage("… بكتب")
+
+    def set(self, raw, final=False):
+        head = raw.lstrip()
+        if head.startswith("{") or head.startswith("```"):
+            return  # ممكن تكون نداء أداة، مش هينفع تتعرض
+        html = md_to_html(raw, streaming=not final)
+        if html == self.last_html:
+            return
+        if len(html) > 3800:
+            return  # الطويل بيتقسم في finish
+        now = time.time()
+        if not final and now - self.last_t < self.throttle:
+            return
+        if not self.mid:
+            self.mid = self.tg.send_get_id(self.chat_id, html, html=True)
+            ok = bool(self.mid)
+        else:
+            ok = self.tg.edit(self.chat_id, self.mid, html, html=True)
+        if ok:
+            self.last_t = now
+            self.last_html = html
+            self.edits += 1
+
+    def finish(self, raw, keyboard=None):
+        chunks = md_chunks(raw)
+        html = md_to_html(chunks[0], streaming=False)
+        ok = False
+        if self.mid:
+            ok = self.tg.edit(self.chat_id, self.mid, html, html=True, keyboard=keyboard)
+        if not ok:
+            self.mid = self.tg.send_get_id(self.chat_id, html, html=True, keyboard=keyboard)
+        for extra in chunks[1:]:
+            self.tg.send(self.chat_id, md_to_html(extra, streaming=False), html=True)
+        return self.mid
+
+
+def _touch_conv(assistant, chat_id, text):
+    """أول سؤال في المحادثة بيبقى عنوانها."""
+    try:
+        base = assistant.conv_base(chat_id)
+        n = assistant.conv_n(chat_id)
+        key = "tg:%s:%d" % (base, n)
+        rows = [r for r in assistant.db.list_convs(200) if r.get("conv_id") == key]
+        title = (rows[0].get("title") if rows else "") or ""
+        if not title:
+            title = " ".join((text or "").split())[:60]
+        assistant.db.save_conv(key, title)
+    except Exception:
+        traceback.print_exc()
+
+
+def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False):
+    """الرد بيتبني في رسالة واحدة وهي بتتعدّل. بترجع نص الرد."""
+    mem = assistant.mem_for(chat_id)
+    if not requeue and time_question(text):
+        answer = clock_answer()
+        assistant.db.add_message(mem, "user", text)
+        assistant.db.add_message(mem, "assistant", answer)
+        print("FASTPATH kind=clock", flush=True)
+        live = LiveMessage(tg, chat_id, mid)
+        live.finish(answer, answer_keyboard())
+        return answer
+    if not requeue:
+        assistant.db.add_message(mem, "user", text)
+        _touch_conv(assistant, chat_id, text)
+    messages = assistant.db.history(mem, 8)
+    system = assistant.system_prompt(mem)
+    live = LiveMessage(tg, chat_id, mid)
+    answer = ""
+    for _ in range(3):
+        parts = []
+        try:
+            for piece in assistant.model.stream(system, messages):
+                parts.append(piece)
+                live.set("".join(parts))
+        except brain.ModelError as e:
+            msg = None
+            if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
+                try:
+                    assistant.db.add_queue(chat_id, mem, text)
+                    print("QUEUED chat=%s" % chat_id, flush=True)
+                    msg = "الخدمة مزحومة دلوقتي 🫡 سبتلك رسالتك محفوظة، وهبعتلك الجواب أول ما الدنيا تهدى."
+                except Exception:
+                    traceback.print_exc()
+            msg = msg or getattr(e, "friendly", None) or assistant.explain_error(str(e))
+            live.finish(msg, answer_keyboard())
+            return msg
+        except Exception as e:
+            traceback.print_exc()
+            msg = assistant.explain_error(str(e))
+            live.finish(msg, answer_keyboard())
+            return msg
+        raw = "".join(parts)
+        call = brain.extract_json_block(raw)
+        tool, args = brain.guess_tool(call)
+        if not tool:
+            answer = brain.strip_json_block(raw) or raw.strip()
+            break
+        result = assistant.run_tool(chat_id, tool, args, live.stage, mem)
+        messages = messages + [
+            {"role": "assistant", "content": raw},
+            {"role": "user", "content": "نتيجة الأداة " + str(tool) + ":\n" + result},
+        ]
+        visible = brain.strip_json_block(raw)
+        if tool == "search_web":
+            answer = ""
+            live.reset()
+        else:
+            answer = visible or result
+            if visible:
+                break
+            live.reset()
+    if not answer:
+        answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
+    assistant.db.add_message(mem, "assistant", answer)
+    live.finish(answer, answer_keyboard())
+    print("STREAMED chat=%s len=%d edits=%d" % (chat_id, len(answer), live.edits), flush=True)
+    return answer
+
+
+def handle_callback(tg, assistant, cq):
+    """زراير تحت الرد: إعادة، تعديل، أو تبديل محادثة."""
+    data = (cq.get("data") or "").strip()
+    msg = cq.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    mid = msg.get("message_id")
+    if not chat_id:
+        return
+    uid = (cq.get("from") or {}).get("id") or chat_id
+    chat_type = (msg.get("chat") or {}).get("type") or "private"
+    is_group = chat_type in ("group", "supergroup")
+    assistant.scope_mem = chat_id if not is_group else -abs(int(uid))
+    assistant.scope_owner = (assistant.scope_mem == assistant.owner_id) or (
+        not is_group and chat_id == assistant.owner_id
+    )
+    tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": ""})
+    try:
+        if data.startswith("dl|"):
+            mode = data.split("|", 1)[1]
+            if mode == "p":
+                url = assistant.db.get_setting("dl:%s" % chat_id) or ""
+                if url:
+                    handle_media(tg, assistant, chat_id, url)
+                return
+            run_download(tg, assistant, chat_id, mid, mode)
+            return
+        if data == "rg":
+            mem = assistant.mem_for(chat_id)
+            last = assistant.db.last_user(mem)
+            if not last:
+                tg.send(chat_id, "مفيش سؤال أعيده.")
+                return
+            assistant.db.delete_last_assistant(mem)
+            stream_answer(tg, assistant, chat_id, last, mid=mid, requeue=True)
+            return
+        if data == "ed":
+            last = assistant.db.last_user(assistant.mem_for(chat_id)) or ""
+            tg.call(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "✏️ عدّل سؤالك: " + last[:800],
+                    "reply_markup": {"force_reply": True, "input_field_placeholder": "السؤال المعدّل"},
+                },
+            )
+            return
+        if data.startswith("sw|"):
+            n = assistant.switch_conv(chat_id, int(data.split("|")[1]))
+            rows = [r for r in assistant.conv_rows(chat_id, 20) if r["n"] == n]
+            title = rows[0]["title"] if rows else ""
+            tg.send(chat_id, "رجعناك لمحادثة %d 📜 %s" % (n, title))
+            return
+    except Exception:
+        traceback.print_exc()
+        tg.send(chat_id, "الزرار مش شغال دلوقتي. جرّب /chats")
+
+
+
+# ---------------------------------------------------------------- تنزيل الميديا
+def fmt_dur(sec):
+    try:
+        sec = int(sec or 0)
+    except Exception:
+        sec = 0
+    if sec >= 3600:
+        return "%d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+def media_keyboard(heights):
+    rows = []
+    hs = [h for h in (heights or []) if h >= 360][:3]
+    if hs:
+        rows.append([{"text": "%dp" % h, "callback_data": "dl|%d" % h} for h in hs])
+    rows.append([{"text": "🎧 صوت MP3", "callback_data": "dl|a"}])
+    return rows
+
+
+def handle_media(tg, assistant, chat_id, url):
+    """لينك فيديو: بنوصفه الأول، وبعدين هو يختار الجودة."""
+    assistant.db.set_setting("dl:%s" % chat_id, url)
+    mid = tg.send_get_id(chat_id, "… بشوف اللينك")
+    info = media.probe(url)
+    if not info.get("ok"):
+        tg.edit(chat_id, mid, info.get("error") or "مش قادر أقرا اللينك ده.", keyboard=[[{"text": "🔁 جرّب تاني", "callback_data": "dl|p"}]])
+        return
+    if info.get("is_live"):
+        tg.edit(chat_id, mid, "ده بث مباشر، مش هينفع يتنزّل كملف.")
+        return
+    head = "🎬 %s\n⏱️ %s" % (info.get("title") or "فيديو", fmt_dur(info.get("duration")))
+    if not info.get("heights"):
+        head += "\n\nمفيش جودات متعددة، هينزّل أحسن حاجة متاحة."
+    else:
+        head += "\n\nاختار الجودة:"
+    tg.edit(chat_id, mid, md_to_html(head), html=True, keyboard=media_keyboard(info.get("heights")))
+
+
+def run_download(tg, assistant, chat_id, mid, mode):
+    url = assistant.db.get_setting("dl:%s" % chat_id) or ""
+    if not url:
+        tg.send(chat_id, "اللينك ضاع مني، ابعته تاني 🙏")
+        return
+    audio = mode == "a"
+    quality = int(mode) if mode.isdigit() else "best"
+    tg.edit(chat_id, mid, "… بنزّل %s" % ("الصوت" if audio else "الفيديو"))
+    res = media.download(url, FILES_DIR, quality=quality, audio_only=audio)
+    if not res.get("ok"):
+        tg.edit(
+            chat_id,
+            mid,
+            res.get("error") or "التنزيل فشل.",
+            keyboard=[[{"text": "🔁 جرّب تاني", "callback_data": "dl|%s" % mode}]],
+        )
+        return
+    sent = tg.send_file(chat_id, res["path"], res["name"])
+    if sent.get("ok"):
+        tg.edit(chat_id, mid, "تم ✅ %s (%s)" % (res["name"], res["size"]))
+    else:
+        tg.edit(chat_id, mid, "نزّلته بس مش عارف أبعته: %s" % str(sent.get("description", ""))[:120])
+
+
+# ---------------------------------------------------------------- المساعد
+class Assistant:
+    def __init__(self, env, db, tg):
+        self.env = env
+        self.db = db
+        self.tg = tg
+        self.model = brain.Model(
+            env.get("MODEL_PROVIDER", "gemini"),
+            env.get("MODEL_API_KEY", ""),
+            env.get("MODEL_NAME", ""),
+            env.get("STRONG_MODEL", "gemini-3.5-flash"),
+            env.get("GROQ_API_KEY", ""),
+            env.get("GROQ_MODEL", ""),
+        )
+        self.owner_id = int(env["OWNER_ID"]) if env.get("OWNER_ID") else None
+        if self.owner_id is None:
+            saved = self.db.get_setting("owner_id")
+            if saved:
+                self.owner_id = int(saved)
+
+    # ---- الذاكرة كاملة في البرومبت ----
+    def system_prompt(self, chat_id):
+        facts = self.db.facts(chat_id)[-20:]
+        memory = "\n".join("- %s" % text for _, text in facts) or "- (لسه فاضي)"
+        # البروفايل بتاع صاحب البوت بس، ومش بيظهر لحد تاني في جروب
+        profile = (self.db.get_setting("profile") or "") if getattr(self, "scope_owner", True) else ""
+        extra = ("\n\nملخص عن صاحبك:\n" + profile) if profile else ""
+        return SYSTEM_PROMPT.format(
+            now=clock_facts(),
+            tools=TOOLS_SPEC,
+        ) + extra + "\n\nحقائق محفوظة:\n" + memory
+
+    # ---- تنفيذ أداة ----
+    PRIVATE_TOOLS = ("download_file", "set_reminder", "list_reminders", "remember", "forget")
+    PRIVATE_REFUSAL = "الحاجة دي خاصة بصاحب البوت، أقدر أساعدك في أي سؤال أو بحث عادي."
+
+    def run_tool(self, chat_id, name, args, progress=None, mem=None):
+        args = args if isinstance(args, dict) else {}
+        if name in self.PRIVATE_TOOLS and not getattr(self, "scope_owner", True):
+            return self.PRIVATE_REFUSAL
+        stage = {
+            "search_web": "بدور في النت…",
+            "download_file": "بنزّل الملف…",
+            "set_reminder": "بسجّل التذكير…",
+            "list_reminders": "بشوف تذكيراتك…",
+            "remember": "بحفظ المعلومة…",
+        }.get(name)
+        if stage and progress:
+            progress(stage)
+        if name == "search_web":
+            return tools_impl.web_search(str(args.get("query", "")))
+        if name == "download_file":
+            res = tools_impl.download_file(str(args.get("url", "")), FILES_DIR)
+            if not res.get("ok"):
+                return "التحميل فشل: " + res.get("error", "سبب غير معروف")
+            sent = self.tg.send_file(chat_id, res["path"], res["name"])
+            note = "اتبعتلك الملف في تليجرام" if sent.get("ok") else "الملف اتحفظ بس مبعتهوش"
+            return "نزّلت الملف: %s (%s) — %s" % (res["name"], res["size"], note)
+        if name == "set_reminder":
+            return self.set_reminder(chat_id, args)
+        if name == "list_reminders":
+            rows = self.db.pending_reminders(chat_id)
+            if not rows:
+                return "مفيش تذكيرات جاية."
+            return "\n".join("%d) %s — %s" % (r["id"], r["text"], r["due_at"]) for r in rows)
+        if name == "remember":
+            text = str(args.get("text", "")).strip()
+            if not text:
+                return "مفيش نص يتحفظ."
+            fid = self.db.add_fact(chat_id, text)
+            return "اتحفظت في الذاكرة برقم %d." % fid
+        if name == "forget":
+            try:
+                n = self.db.forget(chat_id, int(args.get("id")))
+            except Exception:
+                return "الرقم مش صحيح."
+            return "اتمسحت." if n else "مفيش معلومة بالرقم ده."
+        return "أداة غير معروفة: " + str(name)
+
+    def set_reminder(self, chat_id, args):
+        text = str(args.get("text", "")).strip() or "تذكير"
+        due = None
+        if args.get("minutes") not in (None, ""):
+            try:
+                due = datetime.datetime.now() + datetime.timedelta(minutes=float(args["minutes"]))
+            except Exception:
+                due = None
+        if due is None and args.get("at"):
+            raw = str(args["at"]).strip().replace("T", " ")
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    due = datetime.datetime.strptime(raw, fmt)
+                    break
+                except ValueError:
+                    continue
+        if due is None:
+            return "مش فاهم وقت التذكير. استخدم minutes أو at بالشكل 2026-12-23 18:30."
+        if due < datetime.datetime.now():
+            due = datetime.datetime.now() + datetime.timedelta(minutes=1)
+        rid = self.db.add_reminder(chat_id, text, due.strftime("%Y-%m-%d %H:%M:%S"))
+        return "اتسجل تذكير رقم %d الساعة %s: %s" % (rid, due.strftime("%Y-%m-%d %H:%M"), text)
+
+    # ---- المحادثات ----
+    def conv_base(self, chat_id):
+        return getattr(self, "scope_mem", None) or chat_id
+
+    def conv_n(self, chat_id):
+        try:
+            return max(1, int(self.db.get_setting("conv:%s" % self.conv_base(chat_id)) or 1))
+        except Exception:
+            return 1
+
+    def conv_mem(self, base, n):
+        if n <= 1:
+            return base
+        return base * 100 + n if base > 0 else base * 100 - n
+
+    def mem_for(self, chat_id):
+        base = self.conv_base(chat_id)
+        return self.conv_mem(base, self.conv_n(chat_id))
+
+    def new_conv(self, chat_id):
+        base = self.conv_base(chat_id)
+        n = self.conv_n(chat_id) + 1
+        self.db.set_setting("conv:%s" % base, str(n))
+        self.db.save_conv("tg:%s:%d" % (base, n), "")
+        return n
+
+    def switch_conv(self, chat_id, n):
+        base = self.conv_base(chat_id)
+        n = max(1, int(n))
+        self.db.set_setting("conv:%s" % base, str(n))
+        return n
+
+    def conv_rows(self, chat_id, limit=8):
+        base = self.conv_base(chat_id)
+        prefix = "tg:%s:" % base
+        out = []
+        for r in self.db.list_convs(100):
+            cid = str(r.get("conv_id") or "")
+            if not cid.startswith(prefix):
+                continue
+            try:
+                n = int(cid.split(":")[-1])
+            except Exception:
+                continue
+            out.append(
+                {
+                    "n": n,
+                    "title": (r.get("title") or "").strip(),
+                    "count": len(self.db.history(self.conv_mem(base, n), 500)),
+                    "updated": r.get("updated"),
+                }
+            )
+        out.sort(key=lambda x: x["n"])
+        return out[:limit]
+
+    # ---- الرد على رسالة ----
+    def handle(self, chat_id, text, progress=None, queued=False):
+        mem = self.mem_for(chat_id)
+        if not queued and time_question(text):
+            answer = clock_answer()
+            self.db.add_message(mem, "user", text)
+            self.db.add_message(mem, "assistant", answer)
+            print("FASTPATH kind=clock", flush=True)
+            return answer
+        if not queued:
+            self.db.add_message(mem, "user", text)
+        messages = self.db.history(mem, 8)
+        system = self.system_prompt(mem)
+        answer = ""
+        for _ in range(3):
+            try:
+                raw = self.model.reply(system, messages)
+            except brain.ModelError as e:
+                if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
+                    # مفيش مزود شغال دلوقتي: نحوش الرسالة ونحاول تاني في الخلفية
+                    try:
+                        self.db.add_queue(chat_id, getattr(self, "scope_mem", None) or chat_id, text)
+                        print("QUEUED chat=%s" % chat_id, flush=True)
+                        return "الخدمة مزحومة دلوقتي 🫡 سبتلك رسالتك محفوظة، وهبعتلك الجواب أول ما الدنيا تهدى."
+                    except Exception:
+                        traceback.print_exc()
+                return getattr(e, "friendly", None) or self.explain_error(str(e))
+            call = brain.extract_json_block(raw)
+            tool, args = brain.guess_tool(call)
+            if not tool:
+                answer = brain.strip_json_block(raw) or raw.strip()
+                break
+            result = self.run_tool(chat_id, tool, args, progress, mem)
+            visible = brain.strip_json_block(raw)
+            messages = messages + [
+                {"role": "assistant", "content": raw},
+                {"role": "user", "content": "نتيجة الأداة " + str(tool) + ":\n" + result},
+            ]
+            if tool == "search_web":
+                answer = ""
+            else:
+                # الكلام اللي الموديل كتبه قبل الأداة، ومن غيره نتيجة الأداة نفسها
+                answer = visible or result
+        if not answer:
+            answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
+        self.db.add_message(mem, "assistant", answer)
+        return answer
+
+    def explain_error(self, err):
+        low = err.lower()
+        if "429" in low or "quota" in low or "rate" in low:
+            return "الموديل المجاني واصل حدّه دلوقتي (حصة اليوم أو السرعة). استنى دقيقة وجرب تاني، أو غيّر MODEL_NAME في .env."
+        if "401" in low or "403" in low or "api key" in low or "invalid" in low:
+            return "المفتاح مش مقبول. راجع MODEL_API_KEY في ملف .env."
+        if "شبكة" in err or "network" in low or "timed out" in low or "resolve" in low:
+            return "النت فصل أو السيرفر مش رادّ. اتأكد من الاتصال وجرب تاني."
+        return "حصل خطأ في الموديل:\n" + err[:500]
+
+    # ---- أوامر ----
+    def command(self, chat_id, text):
+        cmd, _, rest = text.partition(" ")
+        cmd = cmd.split("@")[0]
+        if cmd in ("/memory", "/forget", "/reminders", "/reset") and not getattr(self, "scope_owner", True):
+            return self.PRIVATE_REFUSAL
+        if cmd in ("/start", "/help"):
+            return (
+                "أهلاً 👋 أنا مساعدك.\n"
+                "كلّمني عادي بالعربي: اسألني، قولي نزّل ملف من لينك، أو فكرني بحاجة.\n\n"
+                "أوامر:\n"
+                "/memory — اللي فاكره عنك\n"
+                "/forget 3 — يمسح معلومة بالرقم\n"
+                "/new — محادثة جديدة\n"
+                "/chats — كل محادثاتك\n"
+                "/switch 2 — ترجع لمحادثة قديمة\n"
+                "/reminders — التذكيرات الجاية\n"
+                "/reset — يمسح المحادثة الحالية (الذاكرة بتفضل)\n"
+                "/del — بالرد على رسالة يمسحها\n"
+                "/id — رقم حسابك"
+            )
+        if cmd == "/id":
+            return "رقم حسابك: %d" % chat_id
+        if cmd == "/memory":
+            facts = self.db.facts(chat_id)
+            if not facts:
+                return "لسه فاضي. قولي حاجة عنك وأنا هفتكرها."
+            return "اللي فاكره عنك:\n" + "\n".join("(%d) %s" % (i, t) for i, t in facts)
+        if cmd == "/forget":
+            try:
+                n = self.db.forget(chat_id, int(rest.strip()))
+            except Exception:
+                return "اكتب: /forget 3"
+            return "اتمسحت." if n else "مفيش معلومة بالرقم ده."
+        if cmd == "/reminders":
+            return self.run_tool(chat_id, "list_reminders", {})
+        if cmd == "/reset":
+            self.db.clear_history(self.mem_for(chat_id))
+            return "مسحت المحادثة. الذاكرة زي ما هي."
+        if cmd in ("/new",):
+            n = self.new_conv(chat_id)
+            return "محادثة جديدة (%d) 🪄 ابدأ من هنا. /chats بيوريك كل محادثاتك." % n
+        if cmd in ("/chats",):
+            rows = self.conv_rows(chat_id)
+            cur = self.conv_n(chat_id)
+            if not rows:
+                return "مفيش محادثات محفوظة لسه. /new يفتحلك واحدة."
+            lines = ["محادثاتك:"]
+            for r in rows:
+                mark = "▸" if r["n"] == cur else "•"
+                lines.append("%s %d) %s (%d رسالة)" % (mark, r["n"], r["title"] or "بدون عنوان", r["count"]))
+            lines.append("\nبدّل بـ /switch 2 أو دوس على الزرار.")
+            cells = [
+                {"text": ("%s %d" % ("▸" if r["n"] == cur else "", r["n"])).strip(), "callback_data": "sw|%d" % r["n"]}
+                for r in rows
+            ]
+            kb = [cells[i : i + 4] for i in range(0, len(cells), 4)]
+            self.tg.send_get_id(chat_id, "\n".join(lines), keyboard=kb)
+            return None
+        if cmd in ("/switch",):
+            try:
+                n = self.switch_conv(chat_id, int(rest.strip()))
+            except Exception:
+                return "اكتب: /switch 2"
+            rows = [r for r in self.conv_rows(chat_id, 20) if r["n"] == n]
+            return "رجعناك لمحادثة %d 📜 %s" % (n, rows[0]["title"] if rows else "")
+        return "أمر مش معروف. اكتب /help"
+
+
+# ---------------------------------------------------------------- صحة الخدمة
+def start_health_server(db, me, assistant_handle, assistant=None):
+    """سيرفر صغير على بورت Render، عشان الخدمة تفضل «شغالة» ومحدش يفتكرها واقعة."""
+    port = int(os.environ.get("PORT", "8080"))
+    started = time.time()
+    bot_name = (me.get("result") or {}).get("username", "")
+
+    tg_holder = {"tg": getattr(assistant, "tg", None)}
+    web_token = os.environ.get("WEB_TOKEN") or uuid.uuid4().hex
+    print("WEB UI on / (token %s…)" % web_token[:6], flush=True)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _web(self):
+            try:
+                return webui.handle(self, assistant, web_token)
+            except Exception:
+                traceback.print_exc()
+                return False
+
+        def do_POST(self):
+            if self._web():
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if self._web():
+                return
+            if self.path.startswith("/dl"):
+                import urllib.parse as _up
+
+                qs = _up.parse_qs(_up.urlparse(self.path).query)
+                url = qs.get("url", [""])[0]
+                qual = qs.get("q", ["best"])[0]
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    elif assistant is None or not getattr(assistant, "owner_id", None):
+                        out = {"ok": False, "error": "no owner yet"}
+                    elif not url:
+                        out = {"ok": False, "error": "no url"}
+                    else:
+                        res = media.download(
+                            url,
+                            FILES_DIR,
+                            quality=(int(qual) if qual.isdigit() else "best"),
+                            audio_only=(qual == "a"),
+                        )
+                        if res.get("ok"):
+                            sent = tg_holder["tg"].send_file(assistant.owner_id, res["path"], res["name"])
+                            out = {
+                                "ok": bool(sent.get("ok")),
+                                "name": res.get("name"),
+                                "size": res.get("size"),
+                                "ms": res.get("ms"),
+                                "telegram": sent.get("ok"),
+                            }
+                        else:
+                            out = {"ok": False, "error": res.get("error"), "ms": res.get("ms")}
+                except Exception as e:
+                    traceback.print_exc()
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/streamdemo"):
+                import urllib.parse as _up
+
+                q = _up.parse_qs(_up.urlparse(self.path).query).get("q", ["عرّفني بنفسك في سطرين"])[0]
+                out = {"ok": False}
+                try:
+                    t0 = time.time()
+                    if assistant is None or not getattr(assistant, "owner_id", None):
+                        out = {"ok": False, "error": "no owner yet"}
+                    else:
+                        assistant.scope_mem = assistant.owner_id
+                        assistant.scope_owner = True
+                        txt = stream_answer(tg_holder["tg"], assistant, assistant.owner_id, q)
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "len": len(txt), "head": txt[:160]}
+                except Exception as e:
+                    traceback.print_exc()
+                    out = {"ok": False, "error": str(e)[:300]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/selftest"):
+                import urllib.parse as _up
+
+                q = _up.parse_qs(_up.urlparse(self.path).query).get("q", ["قول تمام في كلمة واحدة"])[0]
+                t0 = time.time()
+                try:
+                    reply = assistant_handle(0, q)
+                    out = {"ok": True, "ms": int((time.time() - t0) * 1000), "reply": reply[:200], "len": len(reply)}
+                except Exception as e:
+                    out = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": str(e)[:300]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            body = json.dumps(
+                {
+                    "ok": True,
+                    "bot": "@" + bot_name,
+                    "uptime_seconds": int(time.time() - started),
+                    "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "pending_reminders": len(db.due_reminders()),
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("health check على البورت %d" % port, flush=True)
+
+
+# ---------------------------------------------------------------- مؤشر الكتابة
+def keep_typing(tg, chat_id, stop_event, every=4):
+    """بيبعت "بيكتب..." كل شوية لحد ما الشغل يخلص، عشان يبان إن فيه رد جاي."""
+    while not stop_event.is_set():
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        stop_event.wait(every)
+
+
+# ---------------------------------------------------------------- إبقاء الخدمة صاحية
+def self_ping_loop(url, interval=600, startup=20):
+    """بينادي على عنوان الخدمة نفسها كل 10 دقايق، عشان Render ما ينيّمش النسخة المجانية."""
+    if not url:
+        return
+    host, _, path = url.split("://", 1)[-1].partition("/")
+    path = "/" + path
+    time.sleep(startup)  # سيب الخدمة تقوم الأول
+    while True:
+        t0 = time.time()
+        ok = False
+        try:
+            if url.startswith("http://"):
+                urllib.request.urlopen(url, timeout=60).read()
+            else:
+                net.get(host, path, {"User-Agent": "masaadak-selfping"}, timeout=60)
+            ok = True
+        except Exception:
+            ok = False
+        print(
+            "SELF-PING ok=%s ms=%d at=%s" % (ok, int((time.time() - t0) * 1000), datetime.datetime.now().strftime("%H:%M:%S")),
+            flush=True,
+        )
+        time.sleep(interval)
+
+
+
+# ---------------------------------------------------------------- طابور الردود
+def queue_loop(assistant, db, tg):
+    """كل 45 ثانية: نعيد المحاولة على الرسايل المحفوظة، ونسلّم أول ما مزود يرجع."""
+    time.sleep(30)
+    while True:
+        try:
+            for item in db.pending_queue(3):
+                if item["tries"] >= 6:
+                    tg.send(item["chat_id"], "معلش، المزودين كلهم واقفين من بدري 😔 مش قادر أجيب الجواب دلوقتي. جرّب تاني بعد شوية.")
+                    db.finish_queue(item["id"])
+                    print("QUEUE giveup id=%s" % item["id"], flush=True)
+                    continue
+                db.bump_queue(item["id"])
+                t0 = time.time()
+                try:
+                    answer = assistant.handle(item["chat_id"], item["text"], queued=True)
+                except Exception:
+                    traceback.print_exc()
+                    continue
+                if "مزحومة دلوقتي" in answer:
+                    continue
+                tg.send(item["chat_id"], answer)
+                db.finish_queue(item["id"])
+                print("QUEUE sent id=%s ms=%d" % (item["id"], int((time.time() - t0) * 1000)), flush=True)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(45)
+
+# ---------------------------------------------------------------- التذكيرات
+def reminder_loop(assistant, db, tg):
+    while True:
+        try:
+            for r in db.due_reminders():
+                tg.send(r["chat_id"], "⏰ تذكير: " + r["text"])
+                print("REMINDER sent id=%s" % r["id"], flush=True)
+                db.mark_sent(r["id"])
+        except Exception:
+            traceback.print_exc()
+        time.sleep(15)
+
+
+# ---------------------------------------------------------------- التعلّم
+def learning_loop(assistant, db, tg):
+    """كل 5 دقايق: لو فيه 6 رسايل جديدة تتلخص مرة واحدة. ومرة كل يوم: تلخيص كامل."""
+    while True:
+        try:
+            if assistant.owner_id:
+                if db.undistilled(assistant.owner_id, 6):
+                    n = memory_brain.distill(db, assistant.model, assistant.owner_id)
+                    print("LEARN distilled changes=%d" % n, flush=True)
+                if memory_brain.due_for_consolidation(db):
+                    ok = memory_brain.consolidate(db, assistant.model, assistant.owner_id)
+                    print("LEARN consolidated=%s" % ok, flush=True)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(300)
+
+
+TOOL_HINTS = ("نزّل", "نزل", "حمّل", "حمل", "ابحث", "دور", "فكرني", "تذكير", "http://", "https://", "search", "download", "remind")
+
+
+def looks_like_tool(text):
+    low = (text or "").lower()
+    return any(h in low for h in TOOL_HINTS)
+
+
+def handle_message(tg, assistant, chat_id, text, msg=None):
+    """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
+    t0 = time.time()
+    print("MSG chat=%s: %s" % (chat_id, text[:120]), flush=True)
+    try:
+        if text.startswith("/del"):
+            target = (msg.get("reply_to_message") or {}).get("message_id") if isinstance(msg, dict) else None
+            if target:
+                r = tg.call("deleteMessage", {"chat_id": chat_id, "message_id": target})
+                tg.call("deleteMessage", {"chat_id": chat_id, "message_id": msg.get("message_id")})
+                if not r.get("ok"):
+                    tg.send(chat_id, "مش قادر أمسح الرسالة دي (أقدم من 48 ساعة؟).")
+            else:
+                tg.send(chat_id, "ردّ على الرسالة اللي عايز تمسحها واكتب /del")
+            return
+        if text.startswith("/"):
+            reply = assistant.command(chat_id, text)
+            if reply:
+                tg.send(chat_id, reply)
+            print("TIMING chat=%s command total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
+            return
+        stop_typing = threading.Event()
+        threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
+        try:
+            murl = media.media_link_in(text)
+            if murl:
+                handle_media(tg, assistant, chat_id, murl)
+            elif looks_like_tool(text):
+                _touch_conv(assistant, chat_id, text)
+                mid = tg.send_get_id(chat_id, "… بفكر")
+
+                def progress(stage):
+                    if mid:
+                        tg.edit(chat_id, mid, "%s (%dث)" % (stage, int(time.time() - t0)))
+
+                try:
+                    reply = assistant.handle(chat_id, text, progress=progress)
+                except Exception as e:
+                    reply = "حصل خطأ عندي: " + str(e)[:200]
+                tg.edit(chat_id, mid, md_to_html(reply, False), html=True, keyboard=answer_keyboard())
+            else:
+                stream_answer(tg, assistant, chat_id, text)
+        finally:
+            stop_typing.set()
+        print("TIMING chat=%s total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
+    except Exception:
+        traceback.print_exc()
+        tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
+
+
+# ---------------------------------------------------------------- التشغيل
+def check_config(env):
+    problems = []
+    token = env.get("TELEGRAM_TOKEN", "")
+    if not token or ":" not in token:
+        problems.append("TELEGRAM_TOKEN ناقص أو شكله غلط (لازم فيه نقطتين من BotFather).")
+    if not env.get("MODEL_API_KEY"):
+        problems.append("MODEL_API_KEY ناقص (مفتاح Gemini أو Groq).")
+    if env.get("MODEL_PROVIDER", "gemini") not in ("gemini", "groq"):
+        problems.append("MODEL_PROVIDER لازم يكون gemini أو groq.")
+    return problems
+
+
+def main():
+    env = load_env()
+    problems = check_config(env)
+    if problems:
+        print("فيه مشاكل في الإعدادات:")
+        for p in problems:
+            print(" - " + p)
+        print("\nافتح ملف .env واملأه، وبعدين شغّل تاني.")
+        sys.exit(1)
+
+    os.makedirs(FILES_DIR, exist_ok=True)
+    db = store.Store(os.path.join(DATA_DIR, "memory.db"))
+    tg = Telegram(env["TELEGRAM_TOKEN"])
+    assistant = Assistant(env, db, tg)
+
+    me = tg.call("getMe", {})
+    if not me.get("ok"):
+        print("التوكن مش شغال: %s" % me.get("description"))
+        sys.exit(1)
+    print("شغال باسم @%s — سيب الشاشة مفتوحة. للإيقاف: Ctrl+C" % me["result"].get("username"))
+
+    threading.Thread(target=reminder_loop, args=(assistant, db, tg), daemon=True).start()
+    start_health_server(db, me, assistant.handle, assistant)
+    threading.Thread(target=learning_loop, args=(assistant, db, tg), daemon=True).start()
+    threading.Thread(target=queue_loop, args=(assistant, db, tg), daemon=True).start()
+    self_url = env.get("SELF_URL", "https://masaadak-bot-1.onrender.com/")
+    threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
+    print("self-ping on %s" % self_url, flush=True)
+
+    try:
+        if assistant.owner_id and db.get_setting("notified_build") != BUILD:
+            msg = (
+                "اتحدّثت 🪄\n"
+                "• الرد بيظهر وهو بيتكتب\n"
+                "• الأكواد بتتنسخ بضغطة\n"
+                "• /new محادثة جديدة و/chats كل محادثاتك\n"
+                "• تحت كل رد: 🔄 تاني و✏️ عدّل"
+            )
+            if tg.send_get_id(assistant.owner_id, md_to_html(msg), html=True):
+                db.set_setting("notified_build", BUILD)
+    except Exception:
+        traceback.print_exc()
+
+    offset = 0
+    while True:
+        try:
+            upd = tg.get_updates(offset)
+        except KeyboardInterrupt:
+            print("\nاتوقف.")
+            return
+        if not upd.get("ok"):
+            time.sleep(3)
+            continue
+        for u in upd.get("result", []):
+            offset = u["update_id"] + 1
+            cq = u.get("callback_query")
+            if cq:
+                try:
+                    handle_callback(tg, assistant, cq)
+                except Exception:
+                    traceback.print_exc()
+                continue
+            msg = u.get("message") or u.get("edited_message") or {}
+            text = (msg.get("text") or "").strip()
+            chat_id = (msg.get("chat") or {}).get("id")
+            if not chat_id:
+                continue
+            if not text:
+                if msg.get("document") or msg.get("photo") or msg.get("voice") or msg.get("audio"):
+                    tg.send(chat_id, "وصلني الملف 🧩 بس لسه مش بقدر أقرا الملفات — جاي في التحديث اللي بعده.")
+                continue
+            # صاحب البوت: أول حساب يكلمه في الخاص. في الجروبات كل واحد ليه ذاكرته.
+            user_id = (msg.get("from") or {}).get("id") or chat_id
+            chat_type = (msg.get("chat") or {}).get("type") or "private"
+            is_group = chat_type in ("group", "supergroup")
+            if assistant.owner_id is None and not is_group:
+                assistant.owner_id = chat_id
+                db.set_setting("owner_id", chat_id)
+                print("اتقفل على الحساب %s" % chat_id)
+            mem = chat_id if not is_group else -abs(int(user_id))
+            assistant.scope_mem = mem
+            assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
+            try:
+                handle_message(tg, assistant, chat_id, text, msg)
+            except Exception:
+                traceback.print_exc()
+                tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
