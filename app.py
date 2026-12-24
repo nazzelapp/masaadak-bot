@@ -3601,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "remind-2"
+BUILD = "remind-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5949,11 +5949,17 @@ def reminder_fallback(text, now=None):
     return due
 
 
+def reminder_resolve(assistant, text):
+    """الأشكال البسيطة بحساب مباشر (أسرع وأدق)، والمعقدة بالموديل."""
+    due = reminder_fallback(text)
+    what = _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
+    if due:
+        return due, what
+    return parse_reminder(assistant, text)
+
+
 def do_reminder(tg, assistant, chat_id, text):
-    due, what = parse_reminder(assistant, text)
-    if not due:
-        due = reminder_fallback(text)
-        what = what or _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
+    due, what = reminder_resolve(assistant, text)
     if not due:
         tg.send(chat_id, turn_answer(chat_id, "مش فاهم الوقت بالظبط — قولي مثلاً «بعد ساعة» أو «الخميس الصبح» أو «يوم 28 ديسمبر الساعة 10»."))
         return True
@@ -7174,7 +7180,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     else:
                         q = qs.get("q", [""])[0]
                         t0 = time.time()
-                        due, what = parse_reminder(assistant, q)
+                        due, what = reminder_resolve(assistant, q)
                         out = {"ok": bool(due), "ms": int((time.time() - t0) * 1000),
                                "due": due.strftime("%Y-%m-%d %H:%M") if due else "",
                                "due_human": due.strftime("%A %d/%m %H:%M") if due else "",
