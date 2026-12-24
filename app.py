@@ -3601,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "svc-2"
+BUILD = "remind-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5905,8 +5905,55 @@ def parse_reminder(assistant, text, now=None):
     return due, str(data.get("text") or text).strip()[:300]
 
 
+WEEKDAYS = {"السبت": 5, "الاحد": 6, "الاتنين": 0, "الاثنين": 0, "الثلاثاء": 1, "الاربع": 2,
+            "الاربعاء": 2, "الخميس": 3, "الجمعه": 4, "الجمعة": 4}
+DAY_PARTS = (("الفجر", 4), ("الصبح", 9), ("صباحا", 9), ("الضهر", 14), ("الظهر", 14),
+             ("العصر", 17), ("المغرب", 19), ("بالليل", 21), ("الليل", 21))
+
+
+def reminder_fallback(text, now=None):
+    """لو الموديل مقدرش: نفهم الوقت بنفسنا (بعد ساعة / الخميس الصبح / بكرة الضهر)."""
+    now = now or datetime.datetime.now()
+    t = _norm_name(text)
+    m = _re.search(r"بعد\s+(\d+)?\s*(دقيق|دقايق|ساع|ساعات)", t)
+    if m:
+        n = int(m.group(1) or 1)
+        if "دقيق" in m.group(2):
+            return now + datetime.timedelta(minutes=n)
+        return now + datetime.timedelta(hours=n)
+    hour = None
+    for word, h in DAY_PARTS:
+        if word in t:
+            hour = h
+            break
+    if hour is None:
+        return None
+    target = None
+    if "بكره" in t or "بكرة" in t or "غدا" in t:
+        target = now.date() + datetime.timedelta(days=1)
+    elif "النهارده" in t or "النهاردة" in t or "اليوم" in t:
+        target = now.date()
+    else:
+        for name, idx in WEEKDAYS.items():
+            if name in t:
+                days = (idx - now.weekday()) % 7
+                if days == 0:
+                    days = 7 if now.hour >= hour else 0
+                target = now.date() + datetime.timedelta(days=days)
+                break
+    if target is None:
+        return None
+    due = datetime.datetime.combine(target, datetime.time(hour, 0))
+    if due <= now:
+        due += datetime.timedelta(days=7 if "بكره" not in t else 1)
+    return due
+
+
 def do_reminder(tg, assistant, chat_id, text):
     due, what = parse_reminder(assistant, text)
+    if not due:
+        due = reminder_fallback(text)
+        what = what or _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
     if not due:
         tg.send(chat_id, turn_answer(chat_id, "مش فاهم الوقت بالظبط — قولي مثلاً «بعد ساعة» أو «الخميس الصبح» أو «يوم 28 ديسمبر الساعة 10»."))
         return True
