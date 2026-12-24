@@ -5430,8 +5430,8 @@ SOLVE_SYS = """أنت تحل أسئلة جامعية بالاعتماد على �
 - لو الإجابة مش موجودة في المقتطفات اكتب بالظبط: غير مؤكد
 - لو السؤال أو اختياراته مش مقروءة اكتب بالظبط: غير واضح
 - اختيار من متعدد: الحرف بس زي ما هو مكتوب في الاختيارات (أ / ب / ج / د).
-- صح وخطأ: كلمة صح أو خطأ بس.
-- أكمل والمقالي والتعريفات: المصطلح أو العبارة النهائية المختصرة من المصدر، من غير شرح.
+- صح وخطأ: كلمة صح أو خطأ بس. ولو المصدر بينص على عكس العبارة، الإجابة خطأ مش غير مؤكد.
+- أكمل والمقالي والتعريفات: المصطلح أو العبارة النهائية المختصرة من المصدر، من غير شرح، وفي حدود سطر واحد.
 - ممنوع أي مقدمة أو شرح أو تعليق أو ذكر للمصدر أو أرقام صفحات.
 - رجّع JSON بس بالشكل ده: [{"n": "1", "a": "ب"}]
 """
@@ -5531,6 +5531,26 @@ def corpus_pick(rows, question, k=6):
     return [r for _, r in scored[:k]]
 
 
+def with_neighbors(rows, picked, extra=2):
+    """بنجيب الصفحة اللي قبل واللي بعد لأول صفحتين — السؤال ساعات بيتقطع بين صفحتين."""
+    out = list(picked)
+    seen = set((r.get("doc"), str(r.get("page"))) for r in out)
+    by = {}
+    for r in rows:
+        by.setdefault((r.get("doc"), str(r.get("page"))), r)
+    for r in picked[:2]:
+        try:
+            pg = int(str(r.get("page")))
+        except Exception:
+            continue
+        for d in (-1, 1):
+            key = (r.get("doc"), str(pg + d))
+            if key in by and key not in seen:
+                out.append(by[key])
+                seen.add(key)
+    return out[:len(picked) + extra * 2]
+
+
 def solve_questions(assistant, questions, k=6):
     """بيرجع dict رقم -> إجابة، بالاعتماد على الكوربس بس."""
     rows = corpus_rows(assistant)
@@ -5541,6 +5561,7 @@ def solve_questions(assistant, questions, k=6):
         qtext = q.get("text") or ""
         opts = q.get("options") or ""
         picked = corpus_pick(rows, qtext + " " + opts, k)
+        picked = with_neighbors(rows, picked)
         ctx = "\n---\n".join((c.get("body") or "")[:1200] for c in picked) or "(مفيش مقتطفات مطابقة)"
         blocks.append("السؤال %s (%s): %s\nالاختيارات: %s\nمقتطفات المصدر:\n%s"
                       % (q.get("n"), q.get("type") or "", qtext, opts, ctx))
