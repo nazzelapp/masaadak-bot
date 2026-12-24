@@ -3538,7 +3538,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "chap-1"
+BUILD = "chap-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5761,7 +5761,8 @@ CHAP_SYS = """أنت بتلخص فصل من كتاب جامعي لمحمد، ب�
 - كل الأرقام والتعريفات والمصطلحات زي ما هي في الصفحات.
 - من الصفحات المرفقة بس. ممنوع أي معلومة من بره، وممنوع تأليف.
 - لو الصفحات ناقصة أو مش واضحة قول كده في سطر واحد.
-- خليك في حدود صفحة أو صفحتين."""
+- خليك في حدود صفحة أو صفحتين.
+- ممنوع علامات النجمة (**) أو أي ماركداون: استخدم ■ للعناوين و• للنقط بس."""
 
 
 def chapter_summary(assistant, chat_id, query, k=8):
@@ -7483,7 +7484,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             out, npages = chapter_summary(assistant, chat_id, q)
             if out:
                 assistant.db.set_setting("lastq:%s" % chat_id, text)
-                tg.send(chat_id, turn_answer(chat_id, out))
+                tg.send_get_id(chat_id, md_to_html(turn_answer(chat_id, out), False), html=True)
             else:
                 tg.send(chat_id, turn_answer(chat_id, "مش لاقي الصفحات دي في المصدر، قولي اسم الفصل أو رقمه."))
             print("CHAP-DONE chat=%s pages=%d" % (chat_id, npages), flush=True)
