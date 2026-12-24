@@ -3538,7 +3538,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "solve-4"
+BUILD = "solve-5"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5607,6 +5607,25 @@ def format_answers(questions, answers):
     return "\n".join(lines)
 
 
+def looks_like_questions(qs):
+    """الصورة فيها أسئلة فعلًا ولا مجرد صورة عادية؟"""
+    if not isinstance(qs, list) or not qs:
+        return False
+    good = 0
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        if not str(q.get("n") or "").strip():
+            continue
+        typ = (q.get("type") or "").strip().lower()
+        t = (q.get("text") or "").strip()
+        o = (q.get("options") or "").strip()
+        # صفحة أسئلة حتى لو الصورة مش مقروءة: رقم + أي أثر لسؤال
+        if typ == "unclear" or len(t) >= 8 or len(o) >= 3 or typ in ("mcq", "tf", "fill", "essay"):
+            good += 1
+    return good >= 1
+
+
 def solve_image(tg, assistant, chat_id, mid, body, mime, caption=""):
     """صورة أسئلة -> استخراج -> حل من المصدر -> سطور الإجابات بس."""
     b64 = base64.b64encode(body).decode()
@@ -5614,8 +5633,7 @@ def solve_image(tg, assistant, chat_id, mid, body, mime, caption=""):
         raw = assistant.model.vision(EXTRACT_SYS, [], b64, mime, "استخرج الأسئلة زي ما الشرح.")
     except Exception as e:
         print("SOLVE-EXTRACT-FAIL %s" % str(e)[:120], flush=True)
-        tg.edit(chat_id, mid, "غير واضح")
-        return True
+        return False
     qs = None
     try:
         qs = json.loads(brain.extract_json_block(raw) or raw)
@@ -5624,10 +5642,9 @@ def solve_image(tg, assistant, chat_id, mid, body, mime, caption=""):
             qs = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
         except Exception:
             qs = None
-    if not isinstance(qs, list) or not qs:
-        print("SOLVE-EXTRACT-BAD %s" % (raw or "")[:120], flush=True)
-        tg.edit(chat_id, mid, "غير واضح")
-        return True
+    if not looks_like_questions(qs):
+        print("SOLVE-SKIP no-questions", flush=True)
+        return False
     key = "solved:%s" % chat_id
     done = {}
     try:
@@ -5676,7 +5693,9 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
     try:
         if assistant.db.corpus_count() > 0:
-            return solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption)
+            if solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption):
+                return True
+            print("SOLVE-FALLBACK normal-image", flush=True)
     except Exception:
         traceback.print_exc()
     mem = assistant.mem_for(chat_id)
@@ -6053,7 +6072,9 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
     try:
         if assistant.db.corpus_count() > 0:
-            return solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption)
+            if solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption):
+                return True
+            print("SOLVE-FALLBACK normal-image", flush=True)
     except Exception:
         traceback.print_exc()
     mem = assistant.mem_for(chat_id)
