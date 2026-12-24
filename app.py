@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "repeat-1"
+BUILD = "nomedia-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5429,7 +5429,15 @@ def dl_cooldown(assistant, chat_id, seconds=15):
 
 
 def handle_name_search(tg, assistant, chat_id, query):
-    """بحث بالاسم: نتايج بعنوانها ومدتها، وبعدها هو يختار."""
+    """اتقفل خلاص: ممنوع أي قايمة نتايج فيديو/صوت تتبعت في جروب أو خاص."""
+    print("SEARCH-BY-NAME disabled chat=%s q=%s" % (chat_id, (query or "")[:60]), flush=True)
+    try:
+        if int(chat_id) > 0:
+            tg.send(chat_id, "البحث بالاسم اتقفل. ابعت اللينك وأنا أنزّله 🫡")
+    except Exception:
+        pass
+    return
+
     wait = dl_cooldown(assistant, chat_id, 10)
     if wait:
         tg.send(chat_id, "استنى %d ثانية بين كل بحث والتاني 🙏" % wait)
@@ -5455,7 +5463,10 @@ def handle_name_search(tg, assistant, chat_id, query):
 
 
 def handle_pick(tg, assistant, chat_id, mid, idx):
-    """اختار نتيجة: لو أغنية تجارية -> لينك رسمي، غير كده -> جودات التنزيل."""
+    """اتقفل مع البحث بالاسم — مفيش قايمة نتايج تختار منها."""
+    print("PICK disabled chat=%s" % chat_id, flush=True)
+    return
+
     try:
         items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
         item = items[int(idx)]
@@ -6622,7 +6633,15 @@ def dl_cooldown(assistant, chat_id, seconds=15):
 
 
 def handle_name_search(tg, assistant, chat_id, query):
-    """بحث بالاسم: نتايج بعنوانها ومدتها، وبعدها هو يختار."""
+    """اتقفل خلاص: ممنوع أي قايمة نتايج فيديو/صوت تتبعت في جروب أو خاص."""
+    print("SEARCH-BY-NAME disabled chat=%s q=%s" % (chat_id, (query or "")[:60]), flush=True)
+    try:
+        if int(chat_id) > 0:
+            tg.send(chat_id, "البحث بالاسم اتقفل. ابعت اللينك وأنا أنزّله 🫡")
+    except Exception:
+        pass
+    return
+
     wait = dl_cooldown(assistant, chat_id, 10)
     if wait:
         tg.send(chat_id, "استنى %d ثانية بين كل بحث والتاني 🙏" % wait)
@@ -6646,7 +6665,10 @@ def handle_name_search(tg, assistant, chat_id, query):
 
 
 def handle_pick(tg, assistant, chat_id, mid, idx):
-    """اختار نتيجة: لو أغنية تجارية -> لينك رسمي، غير كده -> جودات التنزيل."""
+    """اتقفل مع البحث بالاسم — مفيش قايمة نتايج تختار منها."""
+    print("PICK disabled chat=%s" % chat_id, flush=True)
+    return
+
     try:
         items = json.loads(assistant.db.get_setting("srch:%s" % chat_id) or "[]")
         item = items[int(idx)]
