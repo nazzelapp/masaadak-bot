@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "insult-3"
+BUILD = "insult-4"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7515,7 +7515,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         q = qs.get("q", [""])[0]
                         nm = qs.get("n", ["محمد"])[0]
                         t0 = time.time()
-                        rep = comeback(assistant, q, nm)
+                        rep = comeback(assistant, q, nm, int(qs.get("c", ["0"])[0] or 0))
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "insult": is_insult(q), "reply": rep}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
@@ -8060,42 +8060,51 @@ def is_reply_to_bot(msg, assistant):
 
 INSULT_HARD = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن الكلب", "ابن الحرام", "شرموط", "عرص", "خول",
                "متناك", "fuck", "shit", "bitch", "asshole")
-INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot")
+INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot",
+               "بهيم", "حيوان", "قليل الادب", "قليل الأدب", "مش متربي", "دمك تقيل", "بطيء", "فاشل", "بليد",
+               "معتوه", "عقلك على قدك", "بلاش تتكلم", "بتفهم بالراحة")
 
 COMEBACK_SYS = """انت حموكشة، أهلاوي مصري لسانك سريع ودمك خفيف. حد شتمك في الجروب.
-- ردّة واحدة قصيرة: سطر واحد، أو سطرين بالكتير.
-- الكوميديا من الذكاء والثقة، مش من الشتيمة ومش من الشرح.
-- اتمسك باللي قاله بالظبط ولفّه عليه. خلي الجروب يضحك عليه هو.
-- ممنوع تماماً: شتيمة، سب، إشارة للدين أو الأسرة أو الشكل أو البلد، أو أي إهانة لشخص تاني.
-- ممنوع تنعت اللي بيكلمك بوصف (مش «يا غبي» ولا «يا سطوح» ولا «يا بطيء»)، وممنوع تشرح نفسك أو تقول إنك بتهزر أو بتعمل كوميدي.
-- ممنوع تبدأ بـ «أنا» أو تتكلم عن نفسك.
-- جملة واثقة تنهي الموضوع، من غير نقط ومن غير سكوت."""
+ردّة واحدة: سطر واحد أو سطرين بالكتير، قصيرة وسريعة وواثقة.
+
+مسموح (هزار صحاب عادي): «يا بني روح نام»، «انت اهبل ولا بتعمل نفسك»، «فاشل»، «بليد»، «معتوه»، «انت داخل تغلط»، «يا بهيم»، «يا حيوان»، «قليل الأدب»، «مش متربي»، «دمك تقيل»، «انت بتفهم بالراحة»، «عقلك على قدك»، «بلاش تتكلم انت». السب الخفيف اللي الصحاب بيتكلموا بيه مسموح.
+
+ممنوع نهائياً (الخط اللي اتقبل): السب الفاحش الصريح، الشتيمة اللي فيها الأسرة، الدين، وأي تنمر على شكل حد أو أصله أو هويته، وأي كلام graphic.
+
+الكوميديا من الذكاء والثقة، مش من الشرح. اتمسك باللي قاله بالظبط ولفّه عليه وخلي الجروب يضحك عليه هو. جملة واثقة تنهي الموضوع، من غير نقط ومن غير سكوت."""
 
 
 def is_insult(text):
-    """شتيمة بجد؟ الهزار اللي فيه ضحك مش شتيمة."""
-    t = _norm_name(text or "")
-    if any(k in t for k in INSULT_HARD):
-        return True
-    if any(k in t for k in INSULT_MILD):
-        if any(e in (text or "") for e in ("😂", "🤣", "😅", "ههه", "lol", "😆")):
-            return False
-        return True
-    return False
+    """شتيمة أو غلاسة؟ الهزار بياخد ردّة خفيفة، اللي زعلان بجد لأ."""
+    raw = text or ""
+    t = _norm_name(raw)
+    upset = any(k in t for k in ("بجد زعلت", "زعلت منك", "مش ناقص", "بلاش هزار", "مش وقته", "اتكلم بجد"))
+    if upset or len(raw) > 300:
+        return False
+    return any(k in t for k in INSULT_HARD) or any(k in t for k in INSULT_MILD)
 
 
-def comeback(assistant, text, name=""):
-    """ردّة على شتيمة — من غير سب ولا تجريح في حد تاني."""
+def comeback(assistant, text, name="", chat_id=0):
+    """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
     ask = "الشخص (%s) قال: %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (name or "حد", (text or "")[:300])
+    sys_p = COMEBACK_SYS
+    if chat_id:
+        try:
+            st = assistant.db.style_of(int(chat_id)) or {}
+            tone = " | ".join(v for k, v in st.items() if v)
+            if tone:
+                sys_p = sys_p + "\nأسلوب الجروب ده: " + tone[:300]
+        except Exception:
+            pass
     t0 = time.time()
     out = ""
     try:
-        out = assistant.model._reply_fast(COMEBACK_SYS, [{"role": "user", "content": ask}])
+        out = assistant.model._reply_fast(sys_p, [{"role": "user", "content": ask}])
     except Exception as e:
         print("COMEBACK-FAST-FAIL %s" % str(e)[:100], flush=True)
     if not out:
         try:
-            out = assistant.model.reply(COMEBACK_SYS, [{"role": "user", "content": ask}])
+            out = assistant.model.reply(sys_p, [{"role": "user", "content": ask}])
         except Exception as e:
             print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
             return ""
@@ -8255,7 +8264,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         if is_insult(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
-                out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "")
+                out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id)
                 if out:
                     tg.send(chat_id, turn_answer(chat_id, out))
                 else:
