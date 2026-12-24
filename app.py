@@ -3390,6 +3390,60 @@ def load_env(path=None):
 
 
 # ---------------------------------------------------------------- تليجرام
+# ---- قيود الإرسال في الجروبات: تليجرام ممكن يمنع البوت لحد وقت معين
+TG_MUTED = {}  # chat_id -> (until_ts, reason)
+
+
+def tg_muted(chat_id):
+    try:
+        item = TG_MUTED.get(int(chat_id))
+        if not item:
+            return False
+        if time.time() >= item[0]:
+            TG_MUTED.pop(int(chat_id), None)
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def tg_mute(chat_id, seconds, reason=""):
+    try:
+        TG_MUTED[int(chat_id)] = (time.time() + max(30, int(seconds)), reason[:80])
+        print("TG-MUTE chat=%s for=%ds reason=%s" % (chat_id, int(seconds), reason[:60]), flush=True)
+    except Exception:
+        pass
+
+
+def note_send_failure(chat_id, data):
+    """لو تليجرام منع الإرسال: نسجله ونكتم الشات للمدة اللي قالها، من غير ما نعيد المحاولة."""
+    try:
+        if chat_id is None or not isinstance(data, dict):
+            return
+        desc = str(data.get("description") or "")
+        low = desc.lower()
+        if not desc:
+            return
+        retry = (data.get("parameters") or {}).get("retry_after")
+        if "retry after" in low and not retry:
+            m = _re.search(r"retry after (\d+)", low)
+            retry = int(m.group(1)) if m else None
+        if retry:
+            tg_mute(chat_id, int(retry) + 5, "retry_after")
+            print("TG-SENDFAIL chat=%s retry_after=%s" % (chat_id, retry), flush=True)
+            return
+        if ("not enough rights" in low or "chat_write_forbidden" in low or "have no rights" in low
+                or "bot was kicked" in low or "chat not found" in low or "bot is not a member" in low):
+            tg_mute(chat_id, 6 * 3600, "forbidden")
+            print("TG-SENDFAIL chat=%s forbidden desc=%s" % (chat_id, desc[:80]), flush=True)
+            return
+        if "blocked by the user" in low or "user is deactivated" in low:
+            print("TG-SENDFAIL chat=%s blocked" % chat_id, flush=True)
+            return
+    except Exception:
+        pass
+
+
 class Telegram:
     def __init__(self, token):
         self.token = token
@@ -3397,18 +3451,27 @@ class Telegram:
 
     def call(self, method, params=None, timeout=70, files=None):
         params = params or {}
+        chat_for_guard = params.get("chat_id")
+        if chat_for_guard is not None and tg_muted(chat_for_guard):
+            print("TG-MUTED skip method=%s chat=%s" % (method, chat_for_guard), flush=True)
+            return {"ok": False, "description": "muted locally", "muted": True}
         if files:
             body_bytes, ctype = _multipart(params, files)
         else:
             body_bytes, ctype = json.dumps(params, ensure_ascii=False).encode("utf-8"), "application/json"
         try:
             _, body, _ = net.post("api.telegram.org", "/bot" + self.token + "/" + method, body_bytes, {"Content-Type": ctype}, timeout=timeout)
-            return json.loads(body.decode("utf-8"))
+            data = json.loads(body.decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok") is False:
+                note_send_failure(chat_for_guard, data)
+            return data
         except net.HttpError as e:
             try:
-                return json.loads(e.body)
+                data = json.loads(e.body)
             except Exception:
-                return {"ok": False, "description": "HTTP %s" % e.status}
+                data = {"ok": False, "description": "HTTP %s" % e.status}
+            note_send_failure(chat_for_guard, data)
+            return data
         except Exception as e:
             return {"ok": False, "description": str(e)}
 
@@ -3538,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "chap-2"
+BUILD = "guard-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7432,6 +7495,30 @@ def looks_like_tool(text):
     return any(h in low for h in TOOL_HINTS)
 
 
+SERVICE_KEYS = ("new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
+                "delete_chat_photo", "pinned_message", "group_chat_created", "supergroup_chat_created",
+                "channel_chat_created", "message_auto_delete_timer_changed", "migrate_to_chat_id",
+                "migrate_from_chat_id", "video_chat_started", "video_chat_ended", "video_chat_participants_invited",
+                "proximity_alert_triggered", "forum_topic_created", "forum_topic_closed", "forum_topic_reopened",
+                "general_forum_topic_hidden", "general_forum_topic_unhidden", "write_access_allowed")
+
+
+def is_service_message(msg):
+    """رسائل تليجرام الخدمية (دخول/خروج/كلمة محظورة/تثبيت) مش رسايل مستخدم — البوت ميردش عليها."""
+    if not isinstance(msg, dict):
+        return False
+    for k in SERVICE_KEYS:
+        if k in msg:
+            return True
+    frm = msg.get("from") or {}
+    if frm.get("is_bot"):
+        return True
+    t = (msg.get("text") or "").strip()
+    if "قام باستخدام كلمة محظورة" in t or "used a blocked word" in t.lower():
+        return True
+    return False
+
+
 def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
@@ -7441,6 +7528,9 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
     try:
+        if is_service_message(msg):
+            print("SKIP-SERVICE chat=%s" % chat_id, flush=True)
+            return
         if isinstance(msg, dict) and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
             try:
                 if handle_audio_summary(tg, assistant, chat_id, msg):
