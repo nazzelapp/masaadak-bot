@@ -3538,7 +3538,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "solve-5"
+BUILD = "audio-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5607,6 +5607,153 @@ def format_answers(questions, answers):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- تلخيص الرسائل الصوتية
+AUDIO_SYS = """أنت بتلخص تسجيل صوتي لمحمد بالعامية المصرية.
+- اكتب ملخص قصير في نقاط (•) بالعامية المصرية.
+- كل رقم واسم وميعاد ومصطلح مهم يفضل زي ما هو بالظبط.
+- ممنوع تألف أي حاجة مش في النص، وممنوع تشرح أو تعلّق.
+- لو جزء من النص مش مفهوم قول كده في سطر واحد في الآخر.
+- ممنوع تكتب مقدمة طويلة: سطر واحد يقول التسجيل عن إيه، وبعده النقاط."""
+
+
+def _multipart(fields, files):
+    boundary = "----hk%s" % int(time.time() * 1000)
+    out = b""
+    for k, v in (fields or {}).items():
+        out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode("utf-8")
+    for k, item in (files or {}).items():
+        fname, data, ctype = item
+        out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+                % (boundary, k, fname, ctype)).encode("utf-8")
+        out += data + b"\r\n"
+    out += ("--%s--\r\n" % boundary).encode("utf-8")
+    return out, "multipart/form-data; boundary=" + boundary
+
+
+def groq_transcribe(key, data, fname="audio.ogg", mime="audio/ogg"):
+    """Whisper على Groq — بياخد ogg/mp3/m4a ويرجع النص."""
+    if not key:
+        return ""
+    body, ctype = _multipart(
+        {"model": "whisper-large-v3-turbo", "language": "ar", "response_format": "json", "temperature": "0"},
+        {"file": (fname, data, mime)},
+    )
+    _, raw, _ = net.post("api.groq.com", "/openai/v1/audio/transcriptions", body,
+                         {"Authorization": "Bearer " + key, "Content-Type": ctype, "User-Agent": UA_HEADER},
+                         timeout=180)
+    return (json.loads(raw.decode("utf-8")) or {}).get("text", "").strip()
+
+
+def ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def split_audio(data, suffix=".ogg", chunk_sec=600):
+    """تقسيم الصوت الطويل بـ ffmpeg. بيرجع list من (اسم, bytes)."""
+    exe = ffmpeg_exe()
+    if not exe:
+        return []
+    import subprocess
+    import tempfile
+    src = tempfile.mktemp(suffix=suffix)
+    with open(src, "wb") as f:
+        f.write(data)
+    pattern = tempfile.mktemp(suffix="__%03d" + suffix)
+    try:
+        subprocess.run([exe, "-y", "-i", src, "-f", "segment", "-segment_time", str(chunk_sec),
+                        "-c", "copy", pattern], capture_output=True, timeout=300)
+        out = []
+        i = 0
+        while True:
+            name = pattern.replace("%03d", "%03d" % i)
+            if not os.path.exists(name):
+                break
+            with open(name, "rb") as f:
+                out.append((os.path.basename(name), f.read()))
+            os.remove(name)
+            i += 1
+        return out
+    except Exception:
+        traceback.print_exc()
+        return []
+    finally:
+        try:
+            os.remove(src)
+        except Exception:
+            pass
+
+
+def summarize_audio(assistant, data, fname="voice.ogg", mime="audio/ogg", duration=0):
+    """صوت -> نص -> ملخص بالعامية. بيرجع (نص التسجيل, الملخص, عدد الأجزاء)."""
+    key = getattr(assistant.model, "groq_key", "") or ""
+    if not key:
+        return "", "", 0
+    parts = []
+    if duration and duration > 600:
+        parts = split_audio(data, suffix=os.path.splitext(fname)[1] or ".ogg")
+    if not parts:
+        parts = [(fname, data)]
+    texts = []
+    failed = 0
+    for i, (nm, blob) in enumerate(parts):
+        try:
+            t = groq_transcribe(key, blob, fname=nm, mime=mime)
+        except Exception as e:
+            print("AUDIO-STT-FAIL part=%d %s" % (i, str(e)[:120]), flush=True)
+            failed += 1
+            continue
+        if t:
+            texts.append(t)
+    full = "\n".join(texts).strip()
+    print("AUDIO-STT parts=%d failed=%d chars=%d" % (len(parts), failed, len(full)), flush=True)
+    if not full:
+        return "", "", len(parts)
+    ask = full[:12000]
+    if failed:
+        ask += "\n\n[ملاحظة: جزء من التسجيل مش اتسمع]"
+    try:
+        summary = assistant.model.reply(AUDIO_SYS, [{"role": "user", "content": ask}])
+    except Exception as e:
+        print("AUDIO-SUM-FAIL %s" % str(e)[:120], flush=True)
+        summary = ""
+    return full, summary, len(parts)
+
+
+def handle_audio_summary(tg, assistant, chat_id, msg):
+    """رسالة صوتية أو ملف صوت -> ملخص مكتوب."""
+    item = msg.get("voice") or msg.get("audio") or msg.get("video_note") or {}
+    fid = item.get("file_id")
+    if not fid:
+        return False
+    dur = int(item.get("duration") or 0)
+    mime = item.get("mime_type") or "audio/ogg"
+    mid = tg.send_get_id(chat_id, "… بسمع التسجيل")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=120)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
+        return True
+    full, summary, parts = summarize_audio(assistant, body, fname=os.path.basename(fp), mime=mime, duration=dur)
+    if not summary:
+        tg.edit(chat_id, mid, "التسجيل مش واضح بالنسبالي، مش هخمّن. ابعته تاني أو اكتبه.")
+        print("AUDIO-EMPTY chat=%s dur=%s" % (chat_id, dur), flush=True)
+        return True
+    out = turn_answer(chat_id, summary.strip())
+    tg.edit(chat_id, mid, out)
+    print("AUDIO-OK chat=%s dur=%s parts=%d out=%d" % (chat_id, dur, parts, len(out)), flush=True)
+    return True
+
+
 def looks_like_questions(qs):
     """الصورة فيها أسئلة فعلًا ولا مجرد صورة عادية؟"""
     if not isinstance(qs, list) or not qs:
@@ -6551,6 +6698,35 @@ def start_health_server(db, me, assistant_handle, assistant=None):
         def do_POST(self):
             if self._web():
                 return
+            if self.path.startswith("/audioprobe"):
+                import urllib.parse as _upa
+
+                out = {"ok": False}
+                try:
+                    qs = _upa.parse_qs(_upa.urlparse(self.path).query)
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        length = int(self.headers.get("Content-Length") or 0)
+                        payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                        import base64 as _b64a
+
+                        data = _b64a.b64decode(payload.get("b64") or "")
+                        name = str(payload.get("name") or "probe.mp3")
+                        mime = "audio/mpeg" if name.endswith(".mp3") else "audio/ogg"
+                        t0 = time.time()
+                        full, summary, parts = summarize_audio(assistant, data, fname=name, mime=mime)
+                        out = {"ok": bool(summary), "ms": int((time.time() - t0) * 1000), "parts": parts,
+                               "transcript_len": len(full), "transcript": full[:800], "summary": summary}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/corpusload"):
                 import urllib.parse as _upc
 
@@ -7191,6 +7367,12 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
     try:
+        if isinstance(msg, dict) and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
+            try:
+                if handle_audio_summary(tg, assistant, chat_id, msg):
+                    return
+            except Exception:
+                traceback.print_exc()
         if text.startswith("/del"):
             target = (msg.get("reply_to_message") or {}).get("message_id") if isinstance(msg, dict) else None
             if target:
