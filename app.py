@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "insult-1"
+BUILD = "insult-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8058,33 +8058,48 @@ def is_reply_to_bot(msg, assistant):
     return False
 
 
-INSULT_KEYS = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن الكلب", "ابن الحرام", "شرموط", "عرص", "خول",
-               "غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "متناك",
-               "fuck", "shit", "stupid", "idiot", "bitch", "asshole")
+INSULT_HARD = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن الكلب", "ابن الحرام", "شرموط", "عرص", "خول",
+               "متناك", "fuck", "shit", "bitch", "asshole")
+INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot")
 
 COMEBACK_SYS = """انت حموكشة، أهلاوي مصري لسانك سريع ودمك خفيف. حد شتمك في الجروب.
-- رد بردّة قوية مضحكة بالعامية المصرية، قصيرة (سطر أو اتنين).
-- الرد يخلي الجروب يضحك عليه هو، مش عليك، ويكون مبني على اللي قاله بالظبط.
-- ممنوع: شتيمة، سب، إشارة للدين، للأسرة، للشكل، للبلد، أو لأي حد تاني مش هو اللي شتم.
-- ممنوع تهديد وممنوع قلة أدب. الكوميديا من الذكاء والثقة، مش من الشتايم.
-- متكلمش عن نفسك كتير ومتشرحش. جملة قاتلة وخلاص.
-- لو اللي بيكلمك زعلان بجد مش بهزار، سيب الهزار ورد عادي زي مساعد محترم.
-- متستخدمش نقط ولا تسكت: لازم يكون فيه رد."""
+- ردّة واحدة قصيرة: سطر واحد، أو سطرين بالكتير.
+- الكوميديا من الذكاء والثقة، مش من الشتيمة ومش من الشرح.
+- اتمسك باللي قاله بالظبط ولفّه عليه. خلي الجروب يضحك عليه هو.
+- ممنوع تماماً: شتيمة، سب، إشارة للدين أو الأسرة أو الشكل أو البلد، أو أي إهانة لشخص تاني.
+- ممنوع تنعت اللي بيكلمك بوصف (مش «يا غبي» ولا «يا سطوح» ولا «يا بطيء»)، وممنوع تشرح نفسك أو تقول إنك بتهزر أو بتعمل كوميدي.
+- ممنوع تبدأ بـ «أنا» أو تتكلم عن نفسك.
+- جملة واثقة تنهي الموضوع، من غير نقط ومن غير سكوت."""
 
 
 def is_insult(text):
+    """شتيمة بجد؟ الهزار اللي فيه ضحك مش شتيمة."""
     t = _norm_name(text or "")
-    return any(k in t for k in INSULT_KEYS)
+    if any(k in t for k in INSULT_HARD):
+        return True
+    if any(k in t for k in INSULT_MILD):
+        if any(e in (text or "") for e in ("😂", "🤣", "😅", "ههه", "lol", "😆")):
+            return False
+        return True
+    return False
 
 
 def comeback(assistant, text, name=""):
     """ردّة على شتيمة — من غير سب ولا تجريح في حد تاني."""
     ask = "الشخص (%s) قال: %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (name or "حد", (text or "")[:300])
+    t0 = time.time()
+    out = ""
     try:
-        out = assistant.model.reply(COMEBACK_SYS, [{"role": "user", "content": ask}])
+        out = assistant.model._reply_fast(COMEBACK_SYS, [{"role": "user", "content": ask}])
     except Exception as e:
-        print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
-        return ""
+        print("COMEBACK-FAST-FAIL %s" % str(e)[:100], flush=True)
+    if not out:
+        try:
+            out = assistant.model.reply(COMEBACK_SYS, [{"role": "user", "content": ask}])
+        except Exception as e:
+            print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
+            return ""
+    print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
     out = (out or "").strip()
     if not out or out in ("...", "…"):
         return ""
