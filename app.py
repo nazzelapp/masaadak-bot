@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nomedia-1"
+BUILD = "insult-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7503,6 +7503,29 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/insultprobe"):
+                import urllib.parse as _upi
+
+                qs = _upi.parse_qs(_upi.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        nm = qs.get("n", ["محمد"])[0]
+                        t0 = time.time()
+                        rep = comeback(assistant, q, nm)
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "insult": is_insult(q), "reply": rep}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/remindprobe"):
                 import urllib.parse as _upr
 
@@ -8035,6 +8058,52 @@ def is_reply_to_bot(msg, assistant):
     return False
 
 
+INSULT_KEYS = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن الكلب", "ابن الحرام", "شرموط", "عرص", "خول",
+               "غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "متناك",
+               "fuck", "shit", "stupid", "idiot", "bitch", "asshole")
+
+COMEBACK_SYS = """انت حموكشة، أهلاوي مصري لسانك سريع ودمك خفيف. حد شتمك في الجروب.
+- رد بردّة قوية مضحكة بالعامية المصرية، قصيرة (سطر أو اتنين).
+- الرد يخلي الجروب يضحك عليه هو، مش عليك، ويكون مبني على اللي قاله بالظبط.
+- ممنوع: شتيمة، سب، إشارة للدين، للأسرة، للشكل، للبلد، أو لأي حد تاني مش هو اللي شتم.
+- ممنوع تهديد وممنوع قلة أدب. الكوميديا من الذكاء والثقة، مش من الشتايم.
+- متكلمش عن نفسك كتير ومتشرحش. جملة قاتلة وخلاص.
+- لو اللي بيكلمك زعلان بجد مش بهزار، سيب الهزار ورد عادي زي مساعد محترم.
+- متستخدمش نقط ولا تسكت: لازم يكون فيه رد."""
+
+
+def is_insult(text):
+    t = _norm_name(text or "")
+    return any(k in t for k in INSULT_KEYS)
+
+
+def comeback(assistant, text, name=""):
+    """ردّة على شتيمة — من غير سب ولا تجريح في حد تاني."""
+    ask = "الشخص (%s) قال: %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (name or "حد", (text or "")[:300])
+    try:
+        out = assistant.model.reply(COMEBACK_SYS, [{"role": "user", "content": ask}])
+    except Exception as e:
+        print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
+        return ""
+    out = (out or "").strip()
+    if not out or out in ("...", "…"):
+        return ""
+    print("COMEBACK chat=%s out=%d" % (assistant.scope_mem or 0, len(out)), flush=True)
+    return out
+
+
+INSULT_SEEN = {}
+
+
+def insult_once(chat_id, uid):
+    """ردّة واحدة على كل شتيمة — مفيش تبادل ضربات."""
+    key = (int(chat_id), int(uid or 0))
+    now = time.time()
+    last = INSULT_SEEN.get(key)
+    INSULT_SEEN[key] = now
+    return last is None or now - last > 90
+
+
 SERVICE_NOISE = ("new_chat_members", "left_chat_member", "new_chat_photo", "delete_chat_photo",
                  "group_chat_created", "supergroup_chat_created", "channel_chat_created",
                  "migrate_to_chat_id", "migrate_from_chat_id", "video_chat_started", "video_chat_ended",
@@ -8168,6 +8237,17 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             except Exception:
                 pass
         addressed = called_by_name(text) or is_reply_to_bot(msg, assistant) or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
+        if is_insult(text):
+            uid_i = (msg.get("from") or {}).get("id") or 0
+            if insult_once(chat_id, uid_i):
+                out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "")
+                if out:
+                    tg.send(chat_id, turn_answer(chat_id, out))
+                else:
+                    tg.send(chat_id, turn_answer(chat_id, "كلامك ده محتاج ترجمة، وأنا مش مترجم 🫡"))
+            else:
+                print("INSULT-DRY chat=%s uid=%s" % (chat_id, uid_i), flush=True)
+            return
         if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
             mins = parse_repeat(text)
             if mins:
