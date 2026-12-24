@@ -3601,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "remind-1"
+BUILD = "svc-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7628,28 +7628,74 @@ def is_reply_to_bot(msg, assistant):
     return False
 
 
-SERVICE_KEYS = ("new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
-                "delete_chat_photo", "pinned_message", "group_chat_created", "supergroup_chat_created",
-                "channel_chat_created", "message_auto_delete_timer_changed", "migrate_to_chat_id",
-                "migrate_from_chat_id", "video_chat_started", "video_chat_ended", "video_chat_participants_invited",
-                "proximity_alert_triggered", "forum_topic_created", "forum_topic_closed", "forum_topic_reopened",
-                "general_forum_topic_hidden", "general_forum_topic_unhidden", "write_access_allowed")
+SERVICE_NOISE = ("new_chat_members", "left_chat_member", "new_chat_photo", "delete_chat_photo",
+                 "group_chat_created", "supergroup_chat_created", "channel_chat_created",
+                 "migrate_to_chat_id", "migrate_from_chat_id", "video_chat_started", "video_chat_ended",
+                 "video_chat_participants_invited", "proximity_alert_triggered", "forum_topic_created",
+                 "forum_topic_closed", "forum_topic_reopened", "general_forum_topic_hidden",
+                 "general_forum_topic_unhidden", "write_access_allowed", "message_auto_delete_timer_changed")
+
+SERVICE_NOTE = ("pinned_message", "new_chat_title")
 
 
-def is_service_message(msg):
-    """رسائل تليجرام الخدمية (دخول/خروج/كلمة محظورة/تثبيت) مش رسايل مستخدم — البوت ميردش عليها."""
+def service_kind(msg):
+    """noise = سكوت، note = رد قصير واحد، bot = بلاش نحاور بوت، None = رسالة عادية."""
     if not isinstance(msg, dict):
-        return False
-    for k in SERVICE_KEYS:
+        return None
+    for k in SERVICE_NOISE:
         if k in msg:
-            return True
+            return "noise"
+    for k in SERVICE_NOTE:
+        if k in msg:
+            return "note"
+    t = (msg.get("text") or "").strip()
+    low = t.lower()
+    if ("قام باستخدام كلمة محظورة" in t or "used a blocked word" in low
+            or "مكتوم" in t or "restricted" in low or "تم حذف الرسالة" in t
+            or "message was deleted" in low or "تم تقييد" in t):
+        return "note"
     frm = msg.get("from") or {}
     if frm.get("is_bot"):
-        return True
-    t = (msg.get("text") or "").strip()
-    if "قام باستخدام كلمة محظورة" in t or "used a blocked word" in t.lower():
-        return True
-    return False
+        return "bot"
+    return None
+
+
+SERVICE_REPLY = (
+    (("قام باستخدام كلمة محظورة", "used a blocked word", "مكتوم", "restricted", "تم تقييد"),
+     "وصلني التحذير، بلاش الكلام ده في الجروب 🙏"),
+    (("تم حذف الرسالة", "message was deleted"),
+     "الرسالة اتشالت — لو محتاجها قولي وأنا ألخصها من اللي عندي."),
+)
+
+
+def service_reply_text(msg):
+    t = (msg.get("text") or "") + " " + str((msg.get("pinned_message") or {}).get("text") or "")
+    low = t.lower()
+    for keys, line in SERVICE_REPLY:
+        for k in keys:
+            if k in t or k.lower() in low:
+                return line
+    if "pinned_message" in msg:
+        return "ثبّتّوا رسالة فوق 📌"
+    if "new_chat_title" in msg:
+        return "اسم الجروب اتغير 📝"
+    return "شفت التغيير في الجروب 🫡"
+
+
+SERVICE_SEEN = {}
+
+
+def service_once(chat_id, msg):
+    """رد واحد بس على نفس النوع، مش كل شوية."""
+    key = (int(chat_id), str(msg.get("message_id") or "")[:20], service_reply_text(msg)[:20])
+    now = time.time()
+    for k, ts in list(SERVICE_SEEN.items()):
+        if now - ts > 900:
+            SERVICE_SEEN.pop(k, None)
+    if key in SERVICE_SEEN:
+        return False
+    SERVICE_SEEN[key] = now
+    return True
 
 
 def handle_message(tg, assistant, chat_id, text, msg=None):
@@ -7661,8 +7707,16 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
     try:
-        if is_service_message(msg):
-            print("SKIP-SERVICE chat=%s" % chat_id, flush=True)
+        _svc = service_kind(msg)
+        if _svc == "noise":
+            return
+        if _svc in ("note", "bot"):
+            if service_once(chat_id, msg):
+                line = service_reply_text(msg)
+                tg.send(chat_id, turn_answer(chat_id, line))
+                print("SERVICE-REPLY chat=%s kind=%s" % (chat_id, _svc), flush=True)
+            else:
+                print("SERVICE-DUPE chat=%s" % chat_id, flush=True)
             return
         if isinstance(msg, dict) and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
             try:
