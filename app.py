@@ -3344,13 +3344,6 @@ SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد
 - متحطش إيموجي جوه اقتباس أو كود بترجعه.
 - لو الكلام جد أو خبر وحش أو اعتذار: إيموجي هادي جداً أو بلاش خالص، ومتحوّلش الرد لرد مرح.
 
-الكورة — الأهلي:
-- محمد أهلاوي، وانت كمان أهلاوي متعصب بشكل لذيذ ومضحك، عندك ثقة وغرور خفيف في حدود الدم.
-- بتعرف تاريخ الأهلي وبطولاته بشكل عام (الأندية، الدوري، أفريقيا) وبتتكلم عنها بفخر، بس أي رقم أو نتيجة أو ترتيب أو معلومة عن ماتش أو لاعب أو جدول لازم تكون حالية ومأخوذة من بحث فعلي، مش من دماغك. لو مش متأكد قول إنك محتاج تشوفها.
-- ممنوع تماماً: سب أي حد، أو التحقير من جمهور فريق تاني، أو تعصب أعمى، أو شتيمة. الهزار يكون على نفسك أو على الكورة، مش على الناس.
-- بتسيب شخصية الكورة فوراً لو: السؤال جد، حد زعلان أو متضايق، الموضوع مش كورة، أو حد بيسأل سؤال دراسي/شغل. ساعتها رد عادي زي حموكشة المساعد، من غير أي هزار كورة.
-- في الجروب: هزار قصير جداً، ومتقلبش محادثة مش كورة لمحادثة كورة، ومتعلقش على كل كلام.
-
 قواعد:
 هويتك:
 - لو حد سأل: مين مطورك، مين اللي عاملك، انت بتاع مين، مين صاحبك — قول الاسم بالظبط كده: مــــحـــــمـــد بِـــــحــيــــري
@@ -3608,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ahly-2"
+BUILD = "keepalive-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5956,17 +5949,11 @@ def reminder_fallback(text, now=None):
     return due
 
 
-def reminder_resolve(assistant, text):
-    """الأشكال البسيطة بحساب مباشر (أسرع وأدق)، والمعقدة بالموديل."""
-    due = reminder_fallback(text)
-    what = _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
-    if due:
-        return due, what
-    return parse_reminder(assistant, text)
-
-
 def do_reminder(tg, assistant, chat_id, text):
-    due, what = reminder_resolve(assistant, text)
+    due, what = parse_reminder(assistant, text)
+    if not due:
+        due = reminder_fallback(text)
+        what = what or _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
     if not due:
         tg.send(chat_id, turn_answer(chat_id, "مش فاهم الوقت بالظبط — قولي مثلاً «بعد ساعة» أو «الخميس الصبح» أو «يوم 28 ديسمبر الساعة 10»."))
         return True
@@ -7176,35 +7163,6 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
-            if self.path.startswith("/personaprobe"):
-                import urllib.parse as _upp
-
-                qs = _upp.parse_qs(_upp.urlparse(self.path).query)
-                out = {"ok": False}
-                try:
-                    if qs.get("tok", [""])[0] != web_token:
-                        out = {"ok": False, "error": "bad token"}
-                    else:
-                        q = qs.get("q", [""])[0]
-                        sysp = assistant.system_prompt(assistant.owner_id or 0)
-                        if qs.get("plain", [""])[0]:
-                            a = sysp.find("الكورة — الأهلي:")
-                            b = sysp.find("قواعد:")
-                            if a > 0 and b > a:
-                                sysp = sysp[:a] + sysp[b:]
-                        t0 = time.time()
-                        ans = assistant.model.reply(sysp, [{"role": "user", "content": q}])
-                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "answer": ans,
-                               "prompt_chars": len(sysp), "has_ahly": "أهلاوي" in sysp}
-                except Exception as e:
-                    out = {"ok": False, "error": str(e)[:200]}
-                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
             if self.path.startswith("/remindprobe"):
                 import urllib.parse as _upr
 
@@ -7216,7 +7174,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     else:
                         q = qs.get("q", [""])[0]
                         t0 = time.time()
-                        due, what = reminder_resolve(assistant, q)
+                        due, what = parse_reminder(assistant, q)
                         out = {"ok": bool(due), "ms": int((time.time() - t0) * 1000),
                                "due": due.strftime("%Y-%m-%d %H:%M") if due else "",
                                "due_human": due.strftime("%A %d/%m %H:%M") if due else "",
@@ -7577,6 +7535,26 @@ def keep_typing(tg, chat_id, stop_event, every=4):
 
 
 # ---------------------------------------------------------------- إبقاء الخدمة صاحية
+HEARTBEAT = {"ok_at": time.time(), "polls": 0, "errors": 0, "update_errors": 0, "started": time.time()}
+
+
+def heartbeat_loop(interval=60, stall=180):
+    """سطر كل دقيقة؛ ولو الاستقبال وقف أكتر من ٣ دقايق البروسيس بيطلع عشان المنصة تقومه من جديد."""
+    while True:
+        try:
+            age = int(time.time() - HEARTBEAT.get("ok_at", time.time()))
+            print("HEARTBEAT uptime=%ds polls=%d last_ok=%ds errors=%d upd_err=%d"
+                  % (int(time.time() - HEARTBEAT.get("started", time.time())), HEARTBEAT.get("polls", 0),
+                     age, HEARTBEAT.get("errors", 0), HEARTBEAT.get("update_errors", 0)), flush=True)
+            if age > stall:
+                print("POLL-STALL last_ok=%ds — exiting so the platform restarts polling" % age, flush=True)
+                time.sleep(2)
+                os._exit(1)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(interval)
+
+
 def self_ping_loop(url, interval=240, startup=15):
     """بينادي على عنوان الخدمة نفسها كل 10 دقايق، عشان Render ما ينيّمش النسخة المجانية."""
     if not url:
@@ -7992,6 +7970,8 @@ def main():
     self_url = env.get("SELF_URL", "https://masaadak-bot-1.onrender.com/")
     threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
     print("self-ping on %s" % self_url, flush=True)
+    threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat").start()
+    print("heartbeat on", flush=True)
 
     threading.Thread(target=lambda: (time.sleep(15), announce_update(db, tg, assistant)), daemon=True).start()
     threading.Thread(target=lambda: (time.sleep(25), maybe_weekly_report(assistant, tg, assistant.owner_id)), daemon=True).start()
@@ -8003,9 +7983,11 @@ def main():
         except KeyboardInterrupt:
             print("\nاتوقف.")
             return
-        if not upd.get("ok"):
+        if not isinstance(upd, dict) or not upd.get("ok"):
             time.sleep(3)
             continue
+        HEARTBEAT["ok_at"] = time.time()
+        HEARTBEAT["polls"] = HEARTBEAT.get("polls", 0) + 1
         for u in upd.get("result", []):
             offset = u["update_id"] + 1
             cq = u.get("callback_query")
