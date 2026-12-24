@@ -942,6 +942,29 @@ class Store:
         )
         return True
 
+    def corpus_add_many(self, doc, items):
+        """إدخال دفعة صفحات في طلب واحد — أسرع بكتير من صف صف."""
+        if self.turso is None or not items:
+            return 0
+        made = 0
+        batch = []
+        for it in items:
+            batch.append((doc, str(it.get("page") or ""), int(it.get("chunk") or 0), it.get("body") or ""))
+            if len(batch) >= 100:
+                made += self._corpus_flush(batch)
+                batch = []
+        if batch:
+            made += self._corpus_flush(batch)
+        return made
+
+    def _corpus_flush(self, batch):
+        ph = ",".join(["(?, ?, ?, ?)"] * len(batch))
+        params = []
+        for row in batch:
+            params.extend(row)
+        self.turso.execute("INSERT INTO corpus (doc, page, chunk, body) VALUES " + ph, tuple(params))
+        return len(batch)
+
     def corpus_all(self):
         if self.turso is None:
             return []
@@ -3515,7 +3538,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "solve-1"
+BUILD = "solve-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5421,6 +5444,40 @@ EXTRACT_SYS = """استخرج كل الأسئلة اللي في الصورة ز�
 """
 
 
+PAGE_MARK = _re.compile(r"^\s*(?:={2,}\s*)?(?:page|صفحة|ص)\s*[:#-]?\s*(\d+)\s*(?:={2,})?\s*$", _re.IGNORECASE)
+
+
+def split_corpus_text(text, size=1200):
+    """نص كبير فيه علامات صفحات -> chunks بعنوان الصفحة. علامات مفهومة: === page 12 === أو صفحة 12 أو [12]"""
+    out = []
+    page = ""
+    buf = []
+    n = 0
+
+    def flush():
+        nonlocal buf, n
+        body = "\n".join(buf).strip()
+        if body:
+            out.append({"page": page, "chunk": n, "body": body})
+            n += 1
+        buf = []
+
+    for line in (text or "").splitlines():
+        m = PAGE_MARK.match(line)
+        if not m:
+            m2 = _re.match(r"^\s*\[(\d{1,4})\]\s*$", line)
+            m = m2
+        if m:
+            flush()
+            page = m.group(1)
+            continue
+        if len("\n".join(buf)) + len(line) > size:
+            flush()
+        buf.append(line)
+    flush()
+    return out
+
+
 def corpus_rows(assistant):
     if CORPUS_CACHE["rows"] is None or time.time() - CORPUS_CACHE["at"] > 600:
         try:
@@ -5466,6 +5523,8 @@ def corpus_pick(rows, question, k=6):
             c = body.count(w)
             if c:
                 score += 1 + min(c, 3)
+            elif len(w) >= 5 and body.count(w[:4]):
+                score += 1  # OCR ممكن يكون غيّر حرف في الآخر
         if score:
             scored.append((score, r))
     scored.sort(key=lambda x: -x[0])
@@ -6464,10 +6523,20 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         doc = str(payload.get("doc") or "source")
                         if payload.get("clear"):
                             assistant.db.corpus_clear(doc)
+                        chunks = payload.get("chunks") or []
+                        if not chunks and payload.get("text"):
+                            chunks = split_corpus_text(payload["text"])
                         added = 0
-                        for i, ch in enumerate(payload.get("chunks") or []):
-                            assistant.db.corpus_add(doc, ch.get("page"), ch.get("chunk", i), ch.get("body") or "")
-                            added += 1
+                        for i, ch in enumerate(chunks):
+                            ch.setdefault("chunk", i)
+                        try:
+                            added = assistant.db.corpus_add_many(doc, chunks)
+                        except Exception:
+                            traceback.print_exc()
+                            added = 0
+                            for i, ch in enumerate(chunks):
+                                assistant.db.corpus_add(doc, ch.get("page"), ch.get("chunk", i), ch.get("body") or "")
+                                added += 1
                         corpus_reset()
                         out = {"ok": True, "doc": doc, "added": added, "total": assistant.db.corpus_count()}
                         print("CORPUS-LOAD doc=%s added=%d total=%d" % (doc, added, out["total"]), flush=True)
