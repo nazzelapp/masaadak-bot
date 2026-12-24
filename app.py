@@ -3601,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "svc-1"
+BUILD = "svc-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7656,7 +7656,7 @@ def service_kind(msg):
         return "note"
     frm = msg.get("from") or {}
     if frm.get("is_bot"):
-        return "bot"
+        return "noise"  # بوت بيتكلم عادي: مش بنحاوره
     return None
 
 
