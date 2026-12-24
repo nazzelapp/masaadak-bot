@@ -3608,7 +3608,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ahly-1"
+BUILD = "ahly-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7187,6 +7187,11 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     else:
                         q = qs.get("q", [""])[0]
                         sysp = assistant.system_prompt(assistant.owner_id or 0)
+                        if qs.get("plain", [""])[0]:
+                            a = sysp.find("الكورة — الأهلي:")
+                            b = sysp.find("قواعد:")
+                            if a > 0 and b > a:
+                                sysp = sysp[:a] + sysp[b:]
                         t0 = time.time()
                         ans = assistant.model.reply(sysp, [{"role": "user", "content": q}])
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "answer": ans,
