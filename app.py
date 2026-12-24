@@ -3601,7 +3601,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "guard-1"
+BUILD = "remind-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5858,6 +5858,65 @@ def chapter_summary(assistant, chat_id, query, k=8):
     return (out or "").strip(), len(pages)
 
 
+REMIND_SYS = """استخرج من كلام محمد وقت التذكير بالظبط.
+- الوقت الحالي في القاهرة: {now}
+- رجّع JSON بس: {{"when": "YYYY-MM-DD HH:MM", "text": "اللي يتفكر بيه", "ok": true}}
+- when يكون بتوقيت القاهرة (Africa/Cairo)، 24 ساعة.
+- «بعد ساعة» = الوقت الحالي + ساعة. «الخميس الصبح» = أقرب خميس جاي الساعة 9 صباحًا.
+- لو الوقت مش مفهوم أو ناقص: {{"ok": false}}
+- text يبقى اللي هو عايز يتفكر فيه بكلامه، من غير كلمة «فكرني»."""
+
+
+def is_reminder_request(text):
+    t = _norm_name(text)
+    return bool(_re.search(r"(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني|remind me)", t))
+
+
+def parse_reminder(assistant, text, now=None):
+    """كلام طبيعي -> (datetime, نص التذكير) أو (None, "")"""
+    now = now or datetime.datetime.now()
+    sys_prompt = REMIND_SYS.format(now=now.strftime("%Y-%m-%d %H:%M (%A)"))
+    try:
+        raw = assistant.model.reply(sys_prompt, [{"role": "user", "content": text}])
+    except Exception as e:
+        print("REMIND-PARSE-FAIL %s" % str(e)[:120], flush=True)
+        return None, ""
+    try:
+        data = json.loads(brain.extract_json_block(raw) or raw)
+    except Exception:
+        try:
+            data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        except Exception:
+            return None, ""
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None, ""
+    when = str(data.get("when") or "").strip()
+    due = None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            due = datetime.datetime.strptime(when, fmt)
+            break
+        except ValueError:
+            continue
+    if due is None:
+        return None, ""
+    if due < now:
+        due = now + datetime.timedelta(minutes=1)
+    return due, str(data.get("text") or text).strip()[:300]
+
+
+def do_reminder(tg, assistant, chat_id, text):
+    due, what = parse_reminder(assistant, text)
+    if not due:
+        tg.send(chat_id, turn_answer(chat_id, "مش فاهم الوقت بالظبط — قولي مثلاً «بعد ساعة» أو «الخميس الصبح» أو «يوم 28 ديسمبر الساعة 10»."))
+        return True
+    rid = assistant.db.add_reminder(chat_id, what or "تذكير", due.strftime("%Y-%m-%d %H:%M:%S"))
+    when_txt = due.strftime("%A %d/%m الساعة %H:%M")
+    tg.send(chat_id, turn_answer(chat_id, "تمام يا صاحبي، هفكرك %s: %s" % (when_txt, what or "تذكير")))
+    print("REMIND chat=%s id=%s due=%s" % (chat_id, rid, due.strftime("%Y-%m-%d %H:%M")), flush=True)
+    return True
+
+
 def is_summary_request(text):
     t = _re.sub(r"[\u064B-\u0652\u0640]", "", text or "")
     t = t.replace("أ", "ا").replace("إ", "ا").replace("ى", "ي").replace("ة", "ه")
@@ -7057,6 +7116,32 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/remindprobe"):
+                import urllib.parse as _upr
+
+                qs = _upr.parse_qs(_upr.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        t0 = time.time()
+                        due, what = parse_reminder(assistant, q)
+                        out = {"ok": bool(due), "ms": int((time.time() - t0) * 1000),
+                               "due": due.strftime("%Y-%m-%d %H:%M") if due else "",
+                               "due_human": due.strftime("%A %d/%m %H:%M") if due else "",
+                               "what": what, "now": datetime.datetime.now().strftime("%Y-%m-%d %H:%M %A"),
+                               "named": called_by_name(q) if int(qs.get("grp", ["0"])[0] or 0) else None}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/chapprobe"):
                 import urllib.parse as _upch
 
@@ -7495,6 +7580,54 @@ def looks_like_tool(text):
     return any(h in low for h in TOOL_HINTS)
 
 
+NAME_FORMS = ("حموكشه", "حموكشا", "حموكش", "hamoksha", "hamouksha", "hamoksha_ai", "hamouksha_ai")
+
+
+def _norm_name(t):
+    t = _re.sub(r"[\u064B-\u0652\u0640]", "", t or "")
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي").replace("ة", "ه")
+    return t.lower()
+
+
+def called_by_name(text):
+    """حد كتب اسمه في وسط كلامه؟"""
+    t = _norm_name(text)
+    return any(f in t for f in NAME_FORMS)
+
+
+TRIGGER_TIMES = {}  # (chat, user) -> [ts,...]
+
+
+def trigger_allowed(chat_id, uid, limit=3, window=60):
+    """حد بسيط: ميعرفش يخلي البوت يرد عليه عشر مرات ورا بعض."""
+    try:
+        key = (int(chat_id), int(uid or 0))
+        now = time.time()
+        hits = [t for t in TRIGGER_TIMES.get(key, []) if now - t < window]
+        if len(hits) >= limit:
+            TRIGGER_TIMES[key] = hits
+            return False
+        hits.append(now)
+        TRIGGER_TIMES[key] = hits
+        return True
+    except Exception:
+        return True
+
+
+def is_reply_to_bot(msg, assistant):
+    try:
+        rt = (msg or {}).get("reply_to_message") or {}
+        frm = rt.get("from") or {}
+        me = getattr(assistant, "bot_username", "") or ""
+        if frm.get("is_bot") and (frm.get("username") or "").lower() == me.lower():
+            return True
+        if frm.get("is_bot") and frm.get("id") == getattr(assistant, "bot_id", None):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 SERVICE_KEYS = ("new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
                 "delete_chat_photo", "pinned_message", "group_chat_created", "supergroup_chat_created",
                 "channel_chat_created", "message_auto_delete_timer_changed", "migrate_to_chat_id",
@@ -7569,7 +7702,17 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     threading.Thread(target=lambda: learn_group_style(assistant, chat_id), daemon=True).start()
             except Exception:
                 pass
-        if is_summary_request(text):
+        addressed = called_by_name(text) or is_reply_to_bot(msg, assistant) or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
+        if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
+            do_reminder(tg, assistant, chat_id, text)
+            return
+        if int(chat_id) < 0 and called_by_name(text):
+            uid = (msg.get("from") or {}).get("id") or 0
+            if not trigger_allowed(chat_id, uid):
+                print("NAME-RATE chat=%s uid=%s" % (chat_id, uid), flush=True)
+                return
+            print("NAME-TRIGGER chat=%s uid=%s" % (chat_id, uid), flush=True)
+        if is_summary_request(text) and (int(chat_id) > 0 or addressed):
             q = _re.sub(r"(لخصلي|لخص|ملخص|الفصل|فصل|الكتاب|كتاب|المحاضرة|محاضرة|الدرس|درس|ده|دي|هذا|هذه)", " ", text or "").strip()
             out, npages = chapter_summary(assistant, chat_id, q)
             if out:
