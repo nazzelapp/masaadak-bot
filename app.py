@@ -3538,7 +3538,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "audio-1"
+BUILD = "chap-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5754,6 +5754,52 @@ def handle_audio_summary(tg, assistant, chat_id, msg):
     return True
 
 
+# ---------------------------------------------------------------- تلخيص فصل من المصدر
+CHAP_SYS = """أنت بتلخص فصل من كتاب جامعي لمحمد، بالعامية المصرية.
+- ابدأ بسطر واحد: الفصل ده بيتكلم عن إيه.
+- بعده عناوين فرعية قصيرة (■) وكل عنوان تحته نقط قصيرة.
+- كل الأرقام والتعريفات والمصطلحات زي ما هي في الصفحات.
+- من الصفحات المرفقة بس. ممنوع أي معلومة من بره، وممنوع تأليف.
+- لو الصفحات ناقصة أو مش واضحة قول كده في سطر واحد.
+- خليك في حدود صفحة أو صفحتين."""
+
+
+def chapter_summary(assistant, chat_id, query, k=8):
+    """ملخص فصل من الكوربس. بيرجع (النص, عدد الصفحات)."""
+    rows = corpus_rows(assistant)
+    if not rows:
+        return "", 0
+    q = (query or "").strip()
+    if not q:
+        q = assistant.db.get_setting("lastq:%s" % chat_id) or ""
+    picked = corpus_pick(rows, q, k)
+    if not picked:
+        return "", 0
+    picked = with_neighbors(rows, picked, extra=3)
+    seen, ctx_parts, pages = set(), [], []
+    for r in picked:
+        key = (r.get("doc"), str(r.get("page")))
+        if key in seen:
+            continue
+        seen.add(key)
+        pages.append("%s/%s" % (r.get("doc"), r.get("page")))
+        ctx_parts.append("\n".join([p for p in (r.get("body") or "").splitlines() if p.strip()])[:2000])
+    ctx = "\n\n--- صفحة ---\n\n".join(ctx_parts)
+    try:
+        out = assistant.model.reply(CHAP_SYS, [{"role": "user", "content": "الصفحات:\n" + ctx[:14000]}])
+    except Exception as e:
+        print("CHAP-FAIL %s" % str(e)[:120], flush=True)
+        return "", len(pages)
+    print("CHAP chat=%s pages=%d out=%d" % (chat_id, len(pages), len(out or "")), flush=True)
+    return (out or "").strip(), len(pages)
+
+
+def is_summary_request(text):
+    t = _re.sub(r"[\u064B-\u0652\u0640]", "", text or "")
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("ى", "ي").replace("ة", "ه")
+    return bool(_re.search(r"(لخص|ملخص|summary)", t)) and bool(_re.search(r"(فصل|محاضر|كتاب|الدرس|chapter|باب)", t))
+
+
 def looks_like_questions(qs):
     """الصورة فيها أسئلة فعلًا ولا مجرد صورة عادية؟"""
     if not isinstance(qs, list) or not qs:
@@ -5813,6 +5859,10 @@ def solve_image(tg, assistant, chat_id, mid, body, mime, caption=""):
     except Exception:
         pass
     tg.edit(chat_id, mid, text or "غير مؤكد")
+    try:
+        assistant.db.set_setting("lastq:%s" % chat_id, " ".join((q.get("text") or "") for q in fresh)[:600])
+    except Exception:
+        pass
     print("SOLVE chat=%s qs=%d fresh=%d out=%d" % (chat_id, len(qs), len(fresh), len(text)), flush=True)
     return True
 
@@ -6943,6 +6993,29 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/chapprobe"):
+                import urllib.parse as _upch
+
+                qs = _upch.parse_qs(_upch.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        chat = int(qs.get("chat", ["0"])[0] or 0) or getattr(assistant, "owner_id", 0) or 0
+                        t0 = time.time()
+                        text, npages = chapter_summary(assistant, chat, q)
+                        out = {"ok": bool(text), "ms": int((time.time() - t0) * 1000), "pages": npages, "out": text}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/corpusinfo"):
                 import urllib.parse as _upci
 
@@ -7405,6 +7478,16 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     threading.Thread(target=lambda: learn_group_style(assistant, chat_id), daemon=True).start()
             except Exception:
                 pass
+        if is_summary_request(text):
+            q = _re.sub(r"(لخصلي|لخص|ملخص|الفصل|فصل|الكتاب|كتاب|المحاضرة|محاضرة|الدرس|درس|ده|دي|هذا|هذه)", " ", text or "").strip()
+            out, npages = chapter_summary(assistant, chat_id, q)
+            if out:
+                assistant.db.set_setting("lastq:%s" % chat_id, text)
+                tg.send(chat_id, turn_answer(chat_id, out))
+            else:
+                tg.send(chat_id, turn_answer(chat_id, "مش لاقي الصفحات دي في المصدر، قولي اسم الفصل أو رقمه."))
+            print("CHAP-DONE chat=%s pages=%d" % (chat_id, npages), flush=True)
+            return
         bi = bare_intent(text)
         if not bi and looks_like_request(text):
             bi = model_intent(assistant, text)
