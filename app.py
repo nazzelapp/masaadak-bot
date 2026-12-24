@@ -235,6 +235,14 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS corpus (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc TEXT,
+  page TEXT,
+  chunk INTEGER,
+  body TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_doc ON corpus(doc, chunk);
 CREATE INDEX IF NOT EXISTS idx_msg_chat ON messages(chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_rem_due ON reminders(sent, due_at);
 """
@@ -914,6 +922,38 @@ class Store:
                 "SELECT value FROM settings WHERE key=?", (key,)
             ).fetchone()
         return row["value"] if row else default
+
+    # ---------- كوربس المصدر الدراسي (وضع حل الأسئلة الجامعية)
+    def corpus_clear(self, doc=None):
+        if self.turso is None:
+            return 0
+        if doc:
+            self.turso.execute("DELETE FROM corpus WHERE doc = ?", (doc,))
+        else:
+            self.turso.execute("DELETE FROM corpus")
+        return 1
+
+    def corpus_add(self, doc, page, chunk, body):
+        if self.turso is None:
+            return False
+        self.turso.execute(
+            "INSERT INTO corpus (doc, page, chunk, body) VALUES (?, ?, ?, ?)",
+            (doc, str(page or ""), int(chunk or 0), body or ""),
+        )
+        return True
+
+    def corpus_all(self):
+        if self.turso is None:
+            return []
+        rows = self.turso.execute("SELECT doc, page, chunk, body FROM corpus ORDER BY doc, chunk")
+        return [{"doc": r.get("doc") or "", "page": r.get("page") or "", "chunk": r.get("chunk") or 0,
+                 "body": r.get("body") or ""} for r in rows]
+
+    def corpus_count(self):
+        if self.turso is None:
+            return 0
+        rows = self.turso.execute("SELECT count(*) AS n FROM corpus")
+        return int((rows[0] or {}).get("n") or 0) if rows else 0
 
     def set_setting(self, key, value):
         with self.lock:
@@ -3475,7 +3515,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ladder-2"
+BUILD = "solve-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5357,6 +5397,182 @@ def refers_to_image(text):
     return any(k in t for k in keys)
 
 
+# ---------------------------------------------------------------- وضع حل الأسئلة الجامعية
+CORPUS_CACHE = {"rows": None, "at": 0}
+SOLVED_TTL = 1800
+
+SOLVE_SYS = """أنت تحل أسئلة جامعية بالاعتماد على مقتطفات من المصدر الدراسي فقط.
+قواعد صارمة:
+- استخدم المقتطفات المرفقة فقط، وممنوع تعتمد على معلوماتك العامة.
+- لو الإجابة مش موجودة في المقتطفات اكتب بالظبط: غير مؤكد
+- لو السؤال أو اختياراته مش مقروءة اكتب بالظبط: غير واضح
+- اختيار من متعدد: الحرف بس زي ما هو مكتوب في الاختيارات (أ / ب / ج / د).
+- صح وخطأ: كلمة صح أو خطأ بس.
+- أكمل والمقالي والتعريفات: المصطلح أو العبارة النهائية المختصرة من المصدر، من غير شرح.
+- ممنوع أي مقدمة أو شرح أو تعليق أو ذكر للمصدر أو أرقام صفحات.
+- رجّع JSON بس بالشكل ده: [{"n": "1", "a": "ب"}]
+"""
+
+EXTRACT_SYS = """استخرج كل الأسئلة اللي في الصورة زي ما هي بالظبط.
+- حافظ على ترقيم الورقة زي ما هو.
+- لكل سؤال: الرقم، نص السؤال، الاختيارات لو موجودة، ونوعه (mcq / tf / fill / essay).
+- لو سؤال مش مقروء خلي نوعه unclear.
+- رجّع JSON بس: [{"n":"1","type":"mcq","text":"...","options":"أ) ... ب) ..."}]
+"""
+
+
+def corpus_rows(assistant):
+    if CORPUS_CACHE["rows"] is None or time.time() - CORPUS_CACHE["at"] > 600:
+        try:
+            CORPUS_CACHE["rows"] = assistant.db.corpus_all()
+        except Exception:
+            traceback.print_exc()
+            CORPUS_CACHE["rows"] = []
+        CORPUS_CACHE["at"] = time.time()
+    return CORPUS_CACHE["rows"]
+
+
+def corpus_reset():
+    CORPUS_CACHE["rows"] = None
+    CORPUS_CACHE["at"] = 0
+
+
+def _ar_norm(t):
+    t = t or ""
+    t = _re.sub(r"[\u064B-\u0652\u0670\u0640]", "", t)
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي").replace("ة", "ه")
+    t = _re.sub(r"[^\w\s]", " ", t)
+    return t.lower()
+
+
+SOLVE_STOP = set("من في على عن الي إلى مع هذا هذه ذلك التي الذي ما لا هل كان كانت يكون هو هي هم ان أن او أو ثم قد لقد كل بعض عند بين كما حيث اي إي".split())
+
+
+def _terms(text):
+    return [w for w in _ar_norm(text).split() if len(w) > 2 and w not in SOLVE_STOP]
+
+
+def corpus_pick(rows, question, k=6):
+    ts = _terms(question)
+    if not ts or not rows:
+        return []
+    scored = []
+    for r in rows:
+        body = _ar_norm(r.get("body") or "")
+        if not body:
+            continue
+        score = 0
+        for w in ts:
+            c = body.count(w)
+            if c:
+                score += 1 + min(c, 3)
+        if score:
+            scored.append((score, r))
+    scored.sort(key=lambda x: -x[0])
+    return [r for _, r in scored[:k]]
+
+
+def solve_questions(assistant, questions, k=6):
+    """بيرجع dict رقم -> إجابة، بالاعتماد على الكوربس بس."""
+    rows = corpus_rows(assistant)
+    blocks = []
+    for q in questions:
+        if (q.get("type") or "") == "unclear":
+            continue
+        qtext = q.get("text") or ""
+        opts = q.get("options") or ""
+        picked = corpus_pick(rows, qtext + " " + opts, k)
+        ctx = "\n---\n".join((c.get("body") or "")[:1200] for c in picked) or "(مفيش مقتطفات مطابقة)"
+        blocks.append("السؤال %s (%s): %s\nالاختيارات: %s\nمقتطفات المصدر:\n%s"
+                      % (q.get("n"), q.get("type") or "", qtext, opts, ctx))
+    if not blocks:
+        return {}
+    prompt = "\n\n".join(blocks) + "\n\nرجّع JSON فيه إجابة كل سؤال."
+    try:
+        raw = assistant.model.reply(SOLVE_SYS, [{"role": "user", "content": prompt}])
+    except Exception as e:
+        print("SOLVE-MODELFAIL %s" % str(e)[:120], flush=True)
+        return {}
+    data = None
+    try:
+        data = json.loads(brain.extract_json_block(raw) or raw)
+    except Exception:
+        try:
+            data = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+        except Exception:
+            data = None
+    out = {}
+    if isinstance(data, list):
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            n = str(it.get("n") or "").strip()
+            a = str(it.get("a") or "").strip()
+            if n:
+                out[n] = a or "غير مؤكد"
+    return out
+
+
+def format_answers(questions, answers):
+    lines = []
+    for q in questions:
+        n = str(q.get("n") or "").strip()
+        if not n:
+            continue
+        if (q.get("type") or "") == "unclear":
+            a = "غير واضح"
+        else:
+            a = answers.get(n) or "غير مؤكد"
+        lines.append("%s- %s" % (n, a))
+    return "\n".join(lines)
+
+
+def solve_image(tg, assistant, chat_id, mid, body, mime, caption=""):
+    """صورة أسئلة -> استخراج -> حل من المصدر -> سطور الإجابات بس."""
+    b64 = base64.b64encode(body).decode()
+    try:
+        raw = assistant.model.vision(EXTRACT_SYS, [], b64, mime, "استخرج الأسئلة زي ما الشرح.")
+    except Exception as e:
+        print("SOLVE-EXTRACT-FAIL %s" % str(e)[:120], flush=True)
+        tg.edit(chat_id, mid, "غير واضح")
+        return True
+    qs = None
+    try:
+        qs = json.loads(brain.extract_json_block(raw) or raw)
+    except Exception:
+        try:
+            qs = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+        except Exception:
+            qs = None
+    if not isinstance(qs, list) or not qs:
+        print("SOLVE-EXTRACT-BAD %s" % (raw or "")[:120], flush=True)
+        tg.edit(chat_id, mid, "غير واضح")
+        return True
+    key = "solved:%s" % chat_id
+    done = {}
+    try:
+        done = json.loads(assistant.db.get_setting(key) or "{}") or {}
+    except Exception:
+        done = {}
+    now = time.time()
+    done = {k: v for k, v in done.items() if now - float(v or 0) < SOLVED_TTL}
+    fresh = [q for q in qs if str(q.get("n")) not in done]
+    if not fresh:
+        tg.edit(chat_id, mid, "الإجابات دي اتبعتت خلاص.")
+        return True
+    answers = solve_questions(assistant, fresh)
+    text = format_answers(fresh, answers)
+    for q in fresh:
+        done[str(q.get("n"))] = now
+    try:
+        assistant.db.set_setting(key, json.dumps(done))
+    except Exception:
+        pass
+    tg.edit(chat_id, mid, text or "غير مؤكد")
+    print("SOLVE chat=%s qs=%d fresh=%d out=%d" % (chat_id, len(qs), len(fresh), len(text)), flush=True)
+    return True
+
+
 def handle_image(tg, assistant, chat_id, msg, caption=""):
     """صورة -> تحليل. بترجع True لو اتعاملنا معاها."""
     fid, mime, size = pick_image(msg)
@@ -5378,6 +5594,11 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
         tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
         return True
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    try:
+        if assistant.db.corpus_count() > 0:
+            return solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption)
+    except Exception:
+        traceback.print_exc()
     mem = assistant.mem_for(chat_id)
     assistant.db.add_message(mem, "user", "[صورة] " + (caption or "").strip())
     try:
@@ -5750,6 +5971,11 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
         tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
         return True
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    try:
+        if assistant.db.corpus_count() > 0:
+            return solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption)
+    except Exception:
+        traceback.print_exc()
     mem = assistant.mem_for(chat_id)
     assistant.db.add_message(mem, "user", "[صورة] " + (caption or "").strip())
     try:
@@ -6224,6 +6450,36 @@ def start_health_server(db, me, assistant_handle, assistant=None):
         def do_POST(self):
             if self._web():
                 return
+            if self.path.startswith("/corpusload"):
+                import urllib.parse as _upc
+
+                out = {"ok": False}
+                try:
+                    qs = _upc.parse_qs(_upc.urlparse(self.path).query)
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        length = int(self.headers.get("Content-Length") or 0)
+                        payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                        doc = str(payload.get("doc") or "source")
+                        if payload.get("clear"):
+                            assistant.db.corpus_clear(doc)
+                        added = 0
+                        for i, ch in enumerate(payload.get("chunks") or []):
+                            assistant.db.corpus_add(doc, ch.get("page"), ch.get("chunk", i), ch.get("body") or "")
+                            added += 1
+                        corpus_reset()
+                        out = {"ok": True, "doc": doc, "added": added, "total": assistant.db.corpus_count()}
+                        print("CORPUS-LOAD doc=%s added=%d total=%d" % (doc, added, out["total"]), flush=True)
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/whatsapp"):
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
@@ -6391,6 +6647,58 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         ans = stream_answer(assistant.tg, assistant, chat, q, mid=0)
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "len": len(ans or ""),
                                "cached": bool(assistant.db.cache_get(str(chat), " ".join(_re.sub(r"[^\w\s\u0600-\u06FF]", "", q.lower()).split())))}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/corpusinfo"):
+                import urllib.parse as _upci
+
+                qs = _upci.parse_qs(_upci.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        rows = corpus_rows(assistant)
+                        docs = {}
+                        for r in rows:
+                            docs[r.get("doc") or ""] = docs.get(r.get("doc") or "", 0) + 1
+                        out = {"ok": True, "chunks": len(rows), "docs": docs, "chars": sum(len(r.get("body") or "") for r in rows)}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/solveprobe"):
+                import urllib.parse as _ups
+
+                qs = _ups.parse_qs(_ups.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        typ = qs.get("type", ["essay"])[0]
+                        opts = qs.get("o", [""])[0]
+                        qs_list = [{"n": qs.get("n", ["1"])[0], "type": typ, "text": q, "options": opts}]
+                        picked = corpus_pick(corpus_rows(assistant), q + " " + opts, int(qs.get("k", ["6"])[0] or 6))
+                        t0 = time.time()
+                        answers = solve_questions(assistant, qs_list)
+                        text = format_answers(qs_list, answers)
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "picked": len(picked),
+                               "out": text, "pages": [p.get("page") for p in picked]}
+                        print("SOLVEPROBE q=%s out=%s" % (q[:60], text[:80]), flush=True)
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
