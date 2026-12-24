@@ -3344,6 +3344,13 @@ SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد
 - متحطش إيموجي جوه اقتباس أو كود بترجعه.
 - لو الكلام جد أو خبر وحش أو اعتذار: إيموجي هادي جداً أو بلاش خالص، ومتحوّلش الرد لرد مرح.
 
+الكورة — الأهلي:
+- محمد أهلاوي، وانت كمان أهلاوي متعصب بشكل لذيذ ومضحك، عندك ثقة وغرور خفيف في حدود الدم.
+- بتعرف تاريخ الأهلي وبطولاته بشكل عام (الأندية، الدوري، أفريقيا) وبتتكلم عنها بفخر، بس أي رقم أو نتيجة أو ترتيب أو معلومة عن ماتش أو لاعب أو جدول لازم تكون حالية ومأخوذة من بحث فعلي، مش من دماغك. لو مش متأكد قول إنك محتاج تشوفها.
+- ممنوع تماماً: سب أي حد، أو التحقير من جمهور فريق تاني، أو تعصب أعمى، أو شتيمة. الهزار يكون على نفسك أو على الكورة، مش على الناس.
+- بتسيب شخصية الكورة فوراً لو: السؤال جد، حد زعلان أو متضايق، الموضوع مش كورة، أو حد بيسأل سؤال دراسي/شغل. ساعتها رد عادي زي حموكشة المساعد، من غير أي هزار كورة.
+- في الجروب: هزار قصير جداً، ومتقلبش محادثة مش كورة لمحادثة كورة، ومتعلقش على كل كلام.
+
 قواعد:
 هويتك:
 - لو حد سأل: مين مطورك، مين اللي عاملك، انت بتاع مين، مين صاحبك — قول الاسم بالظبط كده: مــــحـــــمـــد بِـــــحــيــــري
@@ -3601,7 +3608,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "keepalive-1"
+BUILD = "plan-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5949,11 +5956,17 @@ def reminder_fallback(text, now=None):
     return due
 
 
+def reminder_resolve(assistant, text):
+    """الأشكال البسيطة بحساب مباشر (أسرع وأدق)، والمعقدة بالموديل."""
+    due = reminder_fallback(text)
+    what = _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
+    if due:
+        return due, what
+    return parse_reminder(assistant, text)
+
+
 def do_reminder(tg, assistant, chat_id, text):
-    due, what = parse_reminder(assistant, text)
-    if not due:
-        due = reminder_fallback(text)
-        what = what or _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()[:300]
+    due, what = reminder_resolve(assistant, text)
     if not due:
         tg.send(chat_id, turn_answer(chat_id, "مش فاهم الوقت بالظبط — قولي مثلاً «بعد ساعة» أو «الخميس الصبح» أو «يوم 28 ديسمبر الساعة 10»."))
         return True
@@ -5962,6 +5975,121 @@ def do_reminder(tg, assistant, chat_id, text):
     tg.send(chat_id, turn_answer(chat_id, "تمام يا صاحبي، هفكرك %s: %s" % (when_txt, what or "تذكير")))
     print("REMIND chat=%s id=%s due=%s" % (chat_id, rid, due.strftime("%Y-%m-%d %H:%M")), flush=True)
     return True
+
+
+PLAN_SYS = """استخرج من كلام محمد خطة مذاكرة.
+- رجّع JSON بس: {{"ok": true, "exam": "YYYY-MM-DD", "chapters": ["..."], "hours": 2}}
+- exam: تاريخ الامتحان بتوقيت القاهرة، السنة الحالية أو اللي جاية.
+- chapters: الفصول أو الأجزاء اللي هو حددها، زي ما قالها، من غير زيادة.
+- hours: ساعات المذاكرة في اليوم لو قالها، وإلا 2.
+- لو مفيش تاريخ امتحان: {{"ok": false}}
+- ممنوع تخترع فصول أو تواريخ."""
+
+PLAN_TXT = """خطة مذاكرة لحد {exam}
+{lines}
+
+هفكرك كل يوم الساعة {hour}:00 باللي مطلوب فيه. اكتب «خطة» في أي وقت تشوفها، و«الغ خطة» تمسحها."""
+
+
+def plan_intent(text):
+    t = _norm_name(text)
+    return bool(_re.search(r"(خطه|خطة|جدول|plan)", t)) and bool(_re.search(r"(مذاكره|مذاكرة|مراجعه|مراجعة|امتحان|study)", t))
+
+
+def parse_plan(assistant, text):
+    try:
+        raw = assistant.model.reply(PLAN_SYS, [{"role": "user", "content": text}])
+        data = json.loads(brain.extract_json_block(raw) or raw)
+    except Exception as e:
+        print("PLAN-PARSE-FAIL %s" % str(e)[:120], flush=True)
+        return None
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None
+    try:
+        exam = datetime.datetime.strptime(str(data.get("exam")), "%Y-%m-%d").date()
+    except Exception:
+        return None
+    chapters = [str(c).strip() for c in (data.get("chapters") or []) if str(c).strip()]
+    if not chapters:
+        return None
+    hours = int(data.get("hours") or 2)
+    return {"exam": exam, "chapters": chapters, "hours": hours}
+
+
+def build_plan(assistant, chat_id, text):
+    spec = parse_plan(assistant, text)
+    if not spec:
+        return "عايز تاريخ الامتحان والفصول. مثال: «خطة مذاكرة، الامتحان 10 يناير، الفصول 1 و2 و3»."
+    today = datetime.date.today()
+    days = (spec["exam"] - today).days
+    if days < 1:
+        return "تاريخ الامتحان لازم يكون بعد النهاردة."
+    days = min(days, 60)
+    chapters = spec["chapters"]
+    per_day = max(1, -(-len(chapters) // days))
+    plan = []
+    i = 0
+    for d in range(days):
+        day = today + datetime.timedelta(days=d)
+        chunk = chapters[i:i + per_day]
+        if not chunk:
+            break
+        i += per_day
+        plan.append({"date": day.strftime("%Y-%m-%d"), "items": chunk})
+    if i < len(chapters):
+        plan[-1]["items"].extend(chapters[i:])
+    assistant.db.set_setting("plan:%s" % chat_id, json.dumps({"exam": spec["exam"].strftime("%Y-%m-%d"),
+                                                             "hour": 9, "days": plan}, ensure_ascii=False))
+    for row in plan:
+        try:
+            due = datetime.datetime.strptime(row["date"] + " 09:00", "%Y-%m-%d %H:%M")
+            if due > datetime.datetime.now():
+                assistant.db.add_reminder(chat_id, "مذاكرة: " + "، ".join(row["items"]), due.strftime("%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            pass
+    lines = "\n".join("%s — %s" % (r["date"][5:], "، ".join(r["items"])) for r in plan[:14])
+    if len(plan) > 14:
+        lines += "\n… وكمان %d يوم" % (len(plan) - 14)
+    print("PLAN chat=%s days=%d chapters=%d" % (chat_id, len(plan), len(chapters)), flush=True)
+    return PLAN_TXT.format(exam=spec["exam"].strftime("%d/%m"), lines=lines, hour=9)
+
+
+def show_plan(assistant, chat_id):
+    raw = assistant.db.get_setting("plan:%s" % chat_id) or ""
+    if not raw:
+        return "مفيش خطة متسجلة. قولي «خطة مذاكرة، الامتحان ...، الفصول ...»."
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return "الخطة متسجلة بس مش قادر أقراها."
+    lines = "\n".join("%s — %s" % (r["date"][5:], "، ".join(r["items"])) for r in data.get("days", [])[:14])
+    return "خطتك لحد %s:\n%s" % (data.get("exam", "?"), lines)
+
+
+CATCH_SYS = """لخص آخر رسايل الجروب لمحمد اللي كان بعيد.
+- بالعامية المصرية، نقاط قصيرة.
+- ركّز على: القرارات، والطلبات اللي محتاجة حد يعملها، والمواعيد. مين قال إيه لو مهم.
+- من غير نسخ الرسايل، ومن غير أي حاجة مش موجودة فيهم.
+- لو مفيش حاجة مهمة قول: مفيش جديد يستاهل."""
+
+
+def group_catchup(assistant, chat_id, limit=80):
+    rows = assistant.db.history(chat_id, limit)
+    if not rows:
+        return ""
+    body = "\n".join("%s: %s" % (r.get("role"), (r.get("content") or "")[:400]) for r in rows)
+    try:
+        out = assistant.model.reply(CATCH_SYS, [{"role": "user", "content": body[-9000:]}])
+    except Exception as e:
+        print("CATCH-FAIL %s" % str(e)[:120], flush=True)
+        return ""
+    print("CATCH chat=%s msgs=%d out=%d" % (chat_id, len(rows), len(out or "")), flush=True)
+    return (out or "").strip()
+
+
+def catchup_intent(text):
+    t = _norm_name(text)
+    return bool(_re.search(r"(ايه اللي فات|ايه الجديد|ملخص الجروب|اللي فات|catch me up)", t))
 
 
 def is_summary_request(text):
@@ -6807,6 +6935,11 @@ class Assistant:
     def command(self, chat_id, text):
         cmd, _, rest = text.partition(" ")
         cmd = cmd.split("@")[0]
+        if cmd == "/plan":
+            if rest.strip() in ("del", "delete", "الغ"):
+                self.db.set_setting("plan:%s" % chat_id, "")
+                return "اتلغت الخطة."
+            return show_plan(self, chat_id)
         if cmd in ("/memory", "/forget", "/reminders", "/reset") and not getattr(self, "scope_owner", True):
             return self.PRIVATE_REFUSAL
         if cmd in ("/start", "/help"):
@@ -7163,6 +7296,35 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/personaprobe"):
+                import urllib.parse as _upp
+
+                qs = _upp.parse_qs(_upp.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        sysp = assistant.system_prompt(assistant.owner_id or 0)
+                        if qs.get("plain", [""])[0]:
+                            a = sysp.find("الكورة — الأهلي:")
+                            b = sysp.find("قواعد:")
+                            if a > 0 and b > a:
+                                sysp = sysp[:a] + sysp[b:]
+                        t0 = time.time()
+                        ans = assistant.model.reply(sysp, [{"role": "user", "content": q}])
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "answer": ans,
+                               "prompt_chars": len(sysp), "has_ahly": "أهلاوي" in sysp}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/remindprobe"):
                 import urllib.parse as _upr
 
@@ -7174,7 +7336,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     else:
                         q = qs.get("q", [""])[0]
                         t0 = time.time()
-                        due, what = parse_reminder(assistant, q)
+                        due, what = reminder_resolve(assistant, q)
                         out = {"ok": bool(due), "ms": int((time.time() - t0) * 1000),
                                "due": due.strftime("%Y-%m-%d %H:%M") if due else "",
                                "due_human": due.strftime("%A %d/%m %H:%M") if due else "",
@@ -7539,7 +7701,7 @@ HEARTBEAT = {"ok_at": time.time(), "polls": 0, "errors": 0, "update_errors": 0, 
 
 
 def heartbeat_loop(interval=60, stall=180):
-    """سطر كل دقيقة؛ ولو الاستقبال وقف أكتر من ٣ دقايق البروسيس بيطلع عشان المنصة تقومه من جديد."""
+    """سطر كل دقيقة + لو الاستقبال وقف: نطلّع البروسيس عشان Render يقومه من جديد."""
     while True:
         try:
             age = int(time.time() - HEARTBEAT.get("ok_at", time.time()))
@@ -7833,6 +7995,13 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 print("NAME-RATE chat=%s uid=%s" % (chat_id, uid), flush=True)
                 return
             print("NAME-TRIGGER chat=%s uid=%s" % (chat_id, uid), flush=True)
+        if plan_intent(text):
+            tg.send(chat_id, turn_answer(chat_id, build_plan(assistant, chat_id, text)))
+            return
+        if catchup_intent(text) and int(chat_id) < 0:
+            out = group_catchup(assistant, chat_id)
+            tg.send(chat_id, turn_answer(chat_id, out or "مفيش رسايل كفاية ألخصها."))
+            return
         if is_summary_request(text) and (int(chat_id) > 0 or addressed):
             q = _re.sub(r"(لخصلي|لخص|ملخص|الفصل|فصل|الكتاب|كتاب|المحاضرة|محاضرة|الدرس|درس|ده|دي|هذا|هذه)", " ", text or "").strip()
             out, npages = chapter_summary(assistant, chat_id, q)
@@ -7988,6 +8157,8 @@ def main():
             continue
         HEARTBEAT["ok_at"] = time.time()
         HEARTBEAT["polls"] = HEARTBEAT.get("polls", 0) + 1
+
+
         for u in upd.get("result", []):
             offset = u["update_id"] + 1
             cq = u.get("callback_query")
