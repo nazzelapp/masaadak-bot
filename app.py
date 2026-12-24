@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "ahly-4"
+BUILD = "repeat-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3995,6 +3995,13 @@ def handle_callback(tg, assistant, cq):
                     tg.send(chat_id, "النسخة دي قديمة — افتح /help وأنا أوريك اللي شغال دلوقتي.")
                 else:
                     open_feature(tg, assistant, chat_id, parts[3])
+            return
+        if data.startswith("rr|"):
+            parts = data.split("|")
+            if len(parts) >= 3 and parts[1] == "stop":
+                out = stop_repeat(assistant, tg, chat_id, uid, parts[2])
+                tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": out[:180]})
+                tg.send(chat_id, out)
             return
         if data.startswith("fb|"):
             if data.split("|")[1] == "last":
@@ -5885,6 +5892,143 @@ REMIND_SYS = """استخرج من كلام محمد وقت التذكير بال
 - text يبقى اللي هو عايز يتفكر فيه بكلامه، من غير كلمة «فكرني»."""
 
 
+REPEAT_MIN = 15
+REPEAT_MAX = 3
+
+
+def repeats_all(db):
+    try:
+        return json.loads(db.get_setting("repeats") or "[]")
+    except Exception:
+        return []
+
+
+def repeats_save(db, rows):
+    try:
+        db.set_setting("repeats", json.dumps(rows, ensure_ascii=False))
+    except Exception:
+        traceback.print_exc()
+
+
+def parse_repeat(text):
+    """«كل نص ساعة» -> 30 دقيقة. بيرجع None لو مش تذكير متكرر."""
+    t = _norm_name(text)
+    if "كل" not in t:
+        return None
+    if "نص ساعه" in t or "نصف ساعه" in t:
+        return 30
+    if "ربع ساعه" in t:
+        return 15
+    m = _re.search(r"كل\s+(\d+)\s*(دقيق|دقايق)", t)
+    if m:
+        return int(m.group(1))
+    m = _re.search(r"كل\s+(\d+)\s*(ساع|ساعات)", t)
+    if m:
+        return int(m.group(1)) * 60
+    if "كل ساعتين" in t:
+        return 120
+    if "كل تلات ساعات" in t or "كل ثلاث ساعات" in t:
+        return 180
+    if "كل ساعه" in t:
+        return 60
+    if "كل يوم" in t:
+        return 1440
+    return None
+
+
+def is_chat_admin(tg, chat_id, uid):
+    """أدمن الجروب بيتأكد من تليجرام نفسه، مش من عندنا."""
+    try:
+        if int(chat_id) > 0:
+            return False
+        r = tg.call("getChatMember", {"chat_id": chat_id, "user_id": uid})
+        st = ((r.get("result") or {}).get("status") or "").lower()
+        return st in ("creator", "administrator")
+    except Exception:
+        return False
+
+
+def add_repeat(assistant, chat_id, uid, text, minutes):
+    rows = repeats_all(assistant.db)
+    if minutes < REPEAT_MIN:
+        return None, ("كل %d دقيقة كتير على تليجرام — البوت اللي بيبعت كل دقيقة بيتقفل. أقل حاجة %d دقيقة."
+                      % (minutes, REPEAT_MIN))
+    mine = [r for r in rows if int(r.get("chat", 0)) == int(chat_id)]
+    if len(mine) >= REPEAT_MAX:
+        return None, "عندك %d تذكيرات متكررة في الشات ده — ده أقصى حاجة. أوقف واحد الأول." % REPEAT_MAX
+    rid = int(time.time() * 1000) % 100000000
+    body = _re.sub(r"^(يا\s+)?(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني)\s*", "", text or "").strip()
+    body = _re.sub(r"^كل\s+(نص|ربع|\d+)?\s*(ساعه|ساعة|ساعتين|دقيق|دقيقه|دقيقة|دقايق|يوم)\s*", "", body).strip() or body
+    rows.append({"id": rid, "chat": int(chat_id), "creator": int(uid or 0), "text": body[:300],
+                 "minutes": int(minutes), "next": time.time() + int(minutes) * 60})
+    repeats_save(assistant.db, rows)
+    return rid, body
+
+
+def stop_repeat(assistant, tg, chat_id, uid, rid):
+    rows = repeats_all(assistant.db)
+    keep, hit = [], None
+    for r in rows:
+        if int(r.get("id", 0)) == int(rid) and int(r.get("chat", 0)) == int(chat_id):
+            hit = r
+            continue
+        keep.append(r)
+    if not hit:
+        return "التذكير ده مش موجود."
+    allowed = int(hit.get("creator") or 0) == int(uid or 0) or is_admin(assistant, chat_id, uid) or is_chat_admin(tg, chat_id, uid)
+    if not allowed:
+        return "مش من حقك توقفه — صاحبه أو أدمن الجروب بس."
+    repeats_save(assistant.db, keep)
+    return "اتوقف."
+
+
+def repeats_keyboard(assistant, tg, chat_id, uid):
+    rows = [r for r in repeats_all(assistant.db) if int(r.get("chat", 0)) == int(chat_id)]
+    kb = []
+    for r in rows:
+        if int(r.get("creator") or 0) == int(uid or 0) or is_admin(assistant, chat_id, uid) or is_chat_admin(tg, chat_id, uid):
+            kb.append([{"text": "⏹ وقّف: %s" % (r.get("text") or "")[:30], "callback_data": "rr|stop|%s" % r.get("id")}])
+    return kb
+
+
+def repeats_line(chat_id, rows):
+    mine = [r for r in rows if int(r.get("chat", 0)) == int(chat_id)]
+    if not mine:
+        return ""
+    out = ["", "متكررة:"]
+    for r in mine:
+        out.append("• كل %d دقيقة: %s" % (int(r.get("minutes") or 0), (r.get("text") or "")[:60]))
+    return "\n".join(out)
+
+
+def repeats_loop(tg, db):
+    """كل 20 ثانية: نبعت اللي وقته جه. لو الشات مكتوم من تليجرام، نستنى مش نحاول."""
+    while True:
+        try:
+            rows = repeats_all(db)
+            if rows:
+                changed = False
+                now = time.time()
+                for r in rows:
+                    if now < float(r.get("next") or 0):
+                        continue
+                    chat = int(r.get("chat") or 0)
+                    if tg_muted(chat):
+                        r["next"] = now + int(r.get("minutes") or 15) * 60
+                        changed = True
+                        print("REPEAT-MUTED chat=%s id=%s" % (chat, r.get("id")), flush=True)
+                        continue
+                    tg.send(chat, "⏰ " + (r.get("text") or "تذكير"))
+                    r["next"] = now + int(r.get("minutes") or 15) * 60
+                    changed = True
+                    print("REPEAT-SENT chat=%s id=%s every=%dm" % (chat, r.get("id"), int(r.get("minutes") or 0)), flush=True)
+                if changed:
+                    repeats_save(db, rows)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(20)
+
+
 def is_reminder_request(text):
     t = _norm_name(text)
     return bool(_re.search(r"(فكرني|فكرنى|ذكرني|ذكرنى|افتكرني|remind me)", t))
@@ -7006,7 +7150,8 @@ class Assistant:
                 return "اكتب: /forget 3"
             return "اتمسحت." if n else "مفيش معلومة بالرقم ده."
         if cmd == "/reminders":
-            return self.run_tool(chat_id, "list_reminders", {})
+            base = self.run_tool(chat_id, "list_reminders", {}) or "مفيش تذكيرات."
+            return base + repeats_line(chat_id, repeats_all(self.db))
         if cmd == "/reset":
             self.db.clear_history(self.mem_for(chat_id))
             return "مسحت المحادثة. الذاكرة زي ما هي."
@@ -7977,7 +8122,11 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         if text.startswith("/"):
             reply = assistant.command(chat_id, text)
             if reply:
-                tg.send(chat_id, reply)
+                if text.strip().split()[0].split("@")[0] == "/reminders":
+                    kb = repeats_keyboard(assistant, tg, chat_id, (msg.get("from") or {}).get("id") or 0)
+                    tg.send_get_id(chat_id, reply, keyboard=kb or None)
+                else:
+                    tg.send(chat_id, reply)
             print("TIMING chat=%s command total=%dms" % (chat_id, int((time.time() - t0) * 1000)), flush=True)
             return
         try:
@@ -7998,6 +8147,15 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 pass
         addressed = called_by_name(text) or is_reply_to_bot(msg, assistant) or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
         if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
+            mins = parse_repeat(text)
+            if mins:
+                uid0 = (msg.get("from") or {}).get("id") or 0
+                rid, res = add_repeat(assistant, chat_id, uid0, text, mins)
+                if rid:
+                    tg.send(chat_id, turn_answer(chat_id, "تمام، هفكرك كل %d دقيقة: %s" % (mins, res)))
+                else:
+                    tg.send(chat_id, turn_answer(chat_id, res))
+                return
             do_reminder(tg, assistant, chat_id, text)
             return
         if int(chat_id) < 0 and called_by_name(text):
@@ -8151,6 +8309,8 @@ def main():
     threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
     print("self-ping on %s" % self_url, flush=True)
     threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat").start()
+    threading.Thread(target=repeats_loop, args=(tg, db), daemon=True, name="repeats").start()
+    print("repeats on", flush=True)
     print("heartbeat on", flush=True)
 
     threading.Thread(target=lambda: (time.sleep(15), announce_update(db, tg, assistant)), daemon=True).start()
