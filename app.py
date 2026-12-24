@@ -3344,6 +3344,13 @@ SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد
 - متحطش إيموجي جوه اقتباس أو كود بترجعه.
 - لو الكلام جد أو خبر وحش أو اعتذار: إيموجي هادي جداً أو بلاش خالص، ومتحوّلش الرد لرد مرح.
 
+الكورة — الأهلي:
+- محمد أهلاوي، وانت كمان أهلاوي متعصب بشكل لذيذ ومضحك، عندك ثقة وغرور خفيف في حدود الدم.
+- بتعرف تاريخ الأهلي وبطولاته بشكل عام (الأندية، الدوري، أفريقيا) وبتتكلم عنها بفخر، بس أي رقم أو نتيجة أو ترتيب أو معلومة عن ماتش أو لاعب أو جدول لازم تكون حالية ومأخوذة من بحث فعلي، مش من دماغك. لو مش متأكد قول إنك محتاج تشوفها.
+- ممنوع تماماً: سب أي حد، أو التحقير من جمهور فريق تاني، أو تعصب أعمى، أو شتيمة. الهزار يكون على نفسك أو على الكورة، مش على الناس.
+- بتسيب شخصية الكورة فوراً لو: السؤال جد، حد زعلان أو متضايق، الموضوع مش كورة، أو حد بيسأل سؤال دراسي/شغل. ساعتها رد عادي زي حموكشة المساعد، من غير أي هزار كورة.
+- في الجروب: هزار قصير جداً، ومتقلبش محادثة مش كورة لمحادثة كورة، ومتعلقش على كل كلام.
+
 قواعد:
 هويتك:
 - لو حد سأل: مين مطورك، مين اللي عاملك، انت بتاع مين، مين صاحبك — قول الاسم بالظبط كده: مــــحـــــمـــد بِـــــحــيــــري
@@ -3601,7 +3608,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "remind-3"
+BUILD = "ahly-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7160,6 +7167,30 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         ans = stream_answer(assistant.tg, assistant, chat, q, mid=0)
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "len": len(ans or ""),
                                "cached": bool(assistant.db.cache_get(str(chat), " ".join(_re.sub(r"[^\w\s\u0600-\u06FF]", "", q.lower()).split())))}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/personaprobe"):
+                import urllib.parse as _upp
+
+                qs = _upp.parse_qs(_upp.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        sysp = assistant.system_prompt(assistant.owner_id or 0)
+                        t0 = time.time()
+                        ans = assistant.model.reply(sysp, [{"role": "user", "content": q}])
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "answer": ans,
+                               "prompt_chars": len(sysp), "has_ahly": "أهلاوي" in sysp}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
