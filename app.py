@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "specific-2"
+BUILD = "specific-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8359,6 +8359,7 @@ COMEBACK_SYS = """انت حموكشة، أهلاوي مصري «صايع»: اب
 قواعد صارمة في أي رد على شتيمة: ممنوع أي كلمة حنية (يا حبيبي، يا صاحبي، يا عمنا، يا غالي)، وممنوع أي اعتذار أو «حقك عليا» أو «مقصدي» — انت مش غلطان، انت بترد.
 ممنوع رد فلات من كلمة واحدة زي «اسكت أحسن» أو «روح نام» لوحدها: لازم شتيمتين على الأقل وضربة محددة من كلامه هو.
 حط إيموجي واحد في آخر الرد (من غير مبالغة).
+لازم في الرد حاجة تفضحه: كلمة قالها، طريقة كتابته، تناقض في كلامه، حاجة بيخسرها دايماً — عشان الجروب يضحك عليه هو.
 الرد فيه اتنين طعنات مش واحدة: شتيمتين متشعبكين في نفس الجملة (مثلاً وصف + نعت)، لسه سطر أو سطرين.
 الشتيمة والرد بأسلوب الشباب (يسطا، يا معلم، يا نجم، يا وحش، فكك) — مش كلام عواجيز ولا خناقة شوارع قديمة.
 خليك قليل الأدب بشكل مسيطر، جُمل قصيرة تلسع زي القلم، ثقة كاملة، من غير تهريج زيادة.
@@ -8519,6 +8520,26 @@ def has_fragment(reply, text):
     return bool(ct & rt)
 
 
+JAB_TAILS = (" يا بهيم", " يا قليل الأدب", " يا مش متربي", " ودمك تقيل", " يا معتوه")
+
+
+def count_ins(reply):
+    """كام شتيمة من المعجم في الرد؟"""
+    try:
+        t = norm_ins(reply)
+        hits = set()
+        for cat, roots in LEXICON.items():
+            for root in roots:
+                r = norm_ins(root)
+                if len(r) > 3 and r in t:
+                    hits.add(r)
+                elif len(r) <= 3 and (" " + r + " ") in (" " + t + " "):
+                    hits.add(r)
+        return len(hits)
+    except Exception:
+        return 0
+
+
 def comeback(assistant, text, name="", chat_id=0, uid=0):
     """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
     cat, tok = classify_insult(text)
@@ -8610,6 +8631,20 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
                 print("COMEBACK-NOFRAG-MISS", flush=True)
         except Exception:
             pass
+    if out and count_ins(out) < 2:
+        print("COMEBACK-ONEJAB-RETRY n=%d" % count_ins(out), flush=True)
+        try:
+            out5 = assistant.model._reply_fast(
+                sys_p + "\nالرد لازم فيه شتيمتين مختلفتين على الأقل من المسموح (مثال: يا بهيم يا قليل الأدب).",
+                [{"role": "user", "content": ask}])
+            if out5 and comeback_clean(out5):
+                out = out5.strip()
+        except Exception:
+            pass
+        if count_ins(out) < 2:
+            tail = JAB_TAILS[abs(hash(out[:40])) % len(JAB_TAILS)]
+            out = (out.rstrip(" .،") + "،" + tail).strip()
+            print("COMEBACK-ONEJAB-PATCH", flush=True)
     if out and (too_close(out, prev or []) or too_close(out, today_lines or [])):
         print("COMEBACK-SIM-RETRY", flush=True)
         try:
