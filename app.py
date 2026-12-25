@@ -3620,7 +3620,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "quality-5"
+BUILD = "quality-6"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -6980,6 +6980,9 @@ class Assistant:
         if text:
             if is_serious(text):
                 base += "\n\nالرسالة دي جد أو حد متضايق: رد مساعد مباشر ومحدد، بدون هزار وبدون إيموجي، واسأله سؤال واحد لو محتاج تفصيل."
+            base += ("\n\nلو الرسالة دي رد على اللي قبلها أو تعليق هزار: جاوب على معناها هي زي ما هو قصدها، "
+                     "ومتحولهاش لطلب شغل، ومتقترحش خيارات ولا خطوات هو مطلبشها. لو مش متأكد من قصده، "
+                     "ردّ عليه بشكل عادي في نفس التركة واسأله سؤال واحد بسيط.")
             if is_real_question(text):
                 base += "\n\nده سؤال حقيقي: جاوب بدقة وبمثال عملي في سطرين أو تلاتة، ولو مش متأكد من رقم قول كده."
             base += "\n\nممنوع LaTeX أو $ أو ** في الرد — اكتب المعادلات برموز بسيطة زي: مساحة الدايرة = π × نق²."
@@ -7625,8 +7628,13 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         cid = int(qs.get("c", ["0"])[0] or 0)
                         t0 = time.time()
                         sysp = assistant.system_prompt(cid, q)
+                        ctx = qs.get("ctx", [""])[0]
                         hint = "long" if len(q) > 220 else "short"
-                        rep = assistant.model.reply(sysp, [{"role": "user", "content": q}], hint=hint)
+                        msgs = []
+                        if ctx:
+                            msgs.append({"role": "user", "content": ctx})
+                        msgs.append({"role": "user", "content": q})
+                        rep = assistant.model.reply(sysp, msgs, hint=hint)
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q, "hint": hint,
                                "serious": is_serious(q), "question": is_real_question(q),
                                "reply": plain_math(rep)}
