@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "quality-1"
+BUILD = "quality-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8020,6 +8020,9 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                     "turso": bool(getattr(db, "turso", None)),
                     "turso_sent": getattr(getattr(db, "mirror", None), "sent", 0),
                     "turso_failed": getattr(getattr(db, "mirror", None), "failed", 0),
+                    "updates_seen": HEARTBEAT.get("updates", 0),
+                    "last_update_age": (int(time.time() - HEARTBEAT["last_update_at"])
+                                        if HEARTBEAT.get("last_update_at") else None),
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -9112,9 +9115,10 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             return
         if int(chat_id) < 0 and called_by_name(text):
             uid = (msg.get("from") or {}).get("id") or 0
-            if not trigger_allowed(chat_id, uid):
+            bare = len([w for w in _norm_name(text).split() if w]) <= 3
+            if (not bare) and (not trigger_allowed(chat_id, uid, limit=6, window=60)):
                 print("NAME-RATE chat=%s uid=%s" % (chat_id, uid), flush=True)
-                return
+                tg.send(chat_id, turn_answer(chat_id, "معاك يا صاحبي، ثانية واحدة بس وأنا معاك 🦅"))
             print("NAME-TRIGGER chat=%s uid=%s" % (chat_id, uid), flush=True)
         if plan_intent(text):
             tg.send(chat_id, turn_answer(chat_id, build_plan(assistant, chat_id, text)))
@@ -9268,7 +9272,10 @@ def main():
     threading.Thread(target=lambda: (time.sleep(15), announce_update(db, tg, assistant)), daemon=True).start()
     threading.Thread(target=lambda: (time.sleep(25), maybe_weekly_report(assistant, tg, assistant.owner_id)), daemon=True).start()
 
-    offset = 0
+    try:
+        offset = int(db.get_setting("poll_offset") or 0)
+    except Exception:
+        offset = 0
     while True:
         try:
             upd = tg.get_updates(offset)
@@ -9280,10 +9287,16 @@ def main():
             continue
         HEARTBEAT["ok_at"] = time.time()
         HEARTBEAT["polls"] = HEARTBEAT.get("polls", 0) + 1
+        try:
+            HEARTBEAT["updates"] = HEARTBEAT.get("updates", 0) + len(upd.get("result") or [])
+            if upd.get("result"):
+                HEARTBEAT["last_update_at"] = time.time()
+        except Exception:
+            pass
 
 
         for u in upd.get("result", []):
-            offset = u["update_id"] + 1
+            cur_offset = u["update_id"] + 1
             cq = u.get("callback_query")
             if cq:
                 try:
@@ -9334,6 +9347,11 @@ def main():
                 traceback.print_exc()
             assistant.scope_mem = mem
             assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
+            offset = cur_offset
+            try:
+                db.set_setting("poll_offset", str(cur_offset))
+            except Exception:
+                pass
             try:
                 before = getattr(tg, "sent_n", 0)
                 assistant._addressed = False
