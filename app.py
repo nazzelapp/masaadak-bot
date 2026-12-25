@@ -3615,7 +3615,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-4"
+BUILD = "nosilent-5"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7509,7 +7509,8 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         out = {"ok": False, "error": "bad token"}
                     else:
                         cases = [c for c in (qs.get("q", [""])[0] or "").split("|") if c]
-                        out = {"ok": True, "cases": [{"text": c, "addressed": bool(called_by_name(c)),
+                        out = {"ok": True, "cases": [{"text": c, "addressed": bool(called_by_name(c) or is_mock(c) or is_insult(c) or insults_owner(c)),
+                                                      "mock": is_mock(c), "owner": insults_owner(c),
                                                       "line": never_silent_line(c)} for c in cases]}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
@@ -8163,6 +8164,41 @@ MOCK_WORDS = ("كلامك فاضي", "كلام فاضي", "ردك وحش", "بت
 MOCK_SUBJECT = ("انت", "انته", "انتا", "حضرتك", "كلامك", "ردك", "بترد", "البوت", "بوت", "حموكشة")
 
 
+OWNER_KEYS = ("محمد", "صاحبك", "مطورك", "اللي عاملك", "اللي بيعملك", "اللي عملك", "بتاعك")
+OWNER_SYS = """انت حموكشة، أهلاوي «صايع» لسانك سريع وواثق. حد قلل من محمد، صاحبك ومطوّرك، أو شتمه أو سخر منه.
+- دافع عنه فوراً بجملة تقيلة تشيل كرامة اللي قال الكلام، وتخلّي الجروب يضحك عليه.
+- اتكلم عنه بفخر وثقة: هو اللي عملك وانت شايفه أذكى واحد في الجروب.
+- اتّمسك باللي قاله بالظبط، ورد الشتيمة أقوى منها. سطر أو سطرين، من غير نقط ومن غير سكوت.
+- مسموح: يا حيوان، يا بهيم، قليل الأدب، متخلف، غبي، فاشل، معتوه، مش متربي.
+- ممنوع: أي كلام عن أسرة حد، الدين كسلاح، السب الفاحش الصريح، وأي تنمر على شكل أو لون أو أصل."""
+
+
+def insults_owner(text):
+    t = _norm_name(text or "")
+    if not any(k in t for k in OWNER_KEYS):
+        return False
+    return any(k in t for k in INSULT_HARD) or any(k in t for k in INSULT_MILD) or any(k in t for k in MOCK_WORDS)
+
+
+def owner_defense(assistant, text, name=""):
+    ask = "الشخص (%s) قال: %s\nرد عليه دفاعاً عن محمد، وخلّي الرد يعضّ." % (name or "حد", (text or "")[:300])
+    t0 = time.time()
+    out = ""
+    try:
+        out = assistant.model._reply_fast(OWNER_SYS, [{"role": "user", "content": ask}])
+    except Exception as e:
+        print("OWNER-FAST-FAIL %s" % str(e)[:100], flush=True)
+    if not out or not comeback_clean(out):
+        try:
+            out2 = assistant.model.reply(OWNER_SYS, [{"role": "user", "content": ask}])
+            out = out2 if out2 and comeback_clean(out2) else COMEBACK_SAFE
+        except Exception:
+            out = COMEBACK_SAFE
+    print("OWNER-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
+    out = (out or "").strip()
+    return out if out not in ("...", "…") else COMEBACK_SAFE
+
+
 def is_mock(text):
     """بيقلل من البوت أو بيتريق عليه من غير ما يذكر اسمه؟ ده كلام موجّه له برضه."""
     t = _norm_name(text or "")
@@ -8471,6 +8507,12 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             maybe_react(tg, chat_id, msg, text, addressed)
         except Exception:
             pass
+        if insults_owner(text):
+            uid_i = (msg.get("from") or {}).get("id") or 0
+            if insult_once(chat_id, uid_i):
+                out = owner_defense(assistant, text, (msg.get("from") or {}).get("first_name") or "")
+                tg.send(chat_id, turn_answer(chat_id, out or never_silent_line(text)))
+            return
         if is_insult(text) or is_mock(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
