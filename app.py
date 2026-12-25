@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "specific-5"
+BUILD = "quality-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3650,6 +3650,27 @@ def turn_prefix(chat_id, html_ok=False):
     except Exception:
         pass
     return ""
+
+
+
+Q_WORDS = ("اشرح", "اشرحلي", "عرفني", "ايه معني", "ايه معنى", "الفرق بين", "ازاي", "إزاي", "ليه", "لماذا",
+           "امتي", "فين", "كام", "احسب", "احسبلي", "فسر", "وضح", "مثال", "يعني ايه", "يعني إيه", "معلومه عن")
+SERIOUS_WORDS = ("مش قادر", "تعبان", "زعلان", "مضايق", "مكتئب", "هموت", "مش عارف اعمل ايه", "محتاج مساعده",
+                 "ورق", "امتحان بكره", "مشكلتي", "خايف", "قلقان", "وفاة", "مات", "مرض", "دكتور")
+
+
+def is_real_question(text):
+    t = (text or "").strip()
+    if "?" in t or "؟" in t:
+        return True
+    if any(w in t for w in Q_WORDS):
+        return True
+    return len(t) > 90
+
+
+def is_serious(text):
+    t = (text or "")
+    return any(w in t for w in SERIOUS_WORDS)
 
 
 def turn_answer(chat_id, text, html_ok=False):
@@ -3888,6 +3909,19 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     hist_n = 6 if len(text or "") < 60 else 8  # سؤال قصير مش محتاج تاريخ طويل
     messages = assistant.db.history(mem, hist_n)
     system = assistant.system_prompt(mem)
+    try:
+        if int(chat_id) < 0:
+            seen = assistant.db.history(int(chat_id), 8)
+            if seen:
+                ctx = "\n".join(((m.get("content") or "")[:120]) for m in seen[-8:])
+                system += "\n\nآخر كلام في الجروب (للسياق بس، ماتنسبش كلام لحد):\n" + ctx[:900]
+    except Exception:
+        pass
+    if is_serious(text):
+        system += "\n\nالرسالة دي جد أو حد متضايق: رد مساعد مباشر ومحدد، بدون هزار وبدون إيموجي، واسأله سؤال واحد لو محتاج تفصيل."
+    if is_real_question(text):
+        system += "\n\nده سؤال حقيقي: جاوب بدقة وبمثال عملي في سطرين أو تلاتة، ولو الرقم أو المعلومة مش متأكد منها قول كده."
+    system += "\n\nممنوع LaTeX أو $ أو ** في الرد — اكتب المعادلات برموز بسيطة زي: مساحة الدايرة = π × نق²."
     live = LiveMessage(tg, chat_id, mid)
     if not live.mid:
         live.mid = tg.send_get_id(chat_id, "…")  # نفس الرسالة هتتحول لنص الرد
@@ -3904,7 +3938,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                     cooling = (time.time() - float(cool)) < 600  # ١٠ دقايق كول داون
                 except Exception:
                     cooling = False
-            hint = "long" if not short else ("short" if not cooling else "")
+            hint = "long" if (not short or is_real_question(text)) else ("short" if not cooling else "")
             for piece in assistant.model.stream(system, messages, hint=hint):
                 # المؤشر بيفضل شغال لحد ما الرد يخلص خالص — مش بيقف عند أول حرف
                 parts.append(piece)
