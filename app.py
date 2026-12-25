@@ -3615,7 +3615,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-5"
+BUILD = "nosilent-6"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8100,7 +8100,8 @@ INSULT_HARD = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن �
                "متناك", "fuck", "shit", "bitch", "asshole")
 INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot",
                "بهيم", "حيوان", "قليل الادب", "قليل الأدب", "مش متربي", "دمك تقيل", "بطيء", "فاشل", "بليد",
-               "معتوه", "عقلك على قدك", "بلاش تتكلم", "بتفهم بالراحة")
+               "معتوه", "عقلك على قدك", "بلاش تتكلم", "بتفهم بالراحة",
+               "حمار", "خروف", "كلب", "جحش", "بغل", "تيس", "عجل", "متخلف", "فاشل")
 
 COMEBACK_ANGLES = (
     "اقلبه على قدّه بكلمة من كلامه هو",
@@ -8144,7 +8145,7 @@ COMEBACK_SYS = """انت حموكشة، أهلاوي مصري «صايع»: اب
 
 ممنوع نهائياً (الخط اللي اتقبل): السب الفاحش الصريح، أي كلام عن أسرة حد (أمك، أبوك، أهلك، مربيك، ربيتك، وراثة، أصلك)، الدين كسلاح أو إهانة، وأي تنمر على شكل حد أو لونه أو أصله أو هويته، وأي كلام graphic. الإشارات الثقافية العادية زي رمضان أو العيد عادي جداً ومش ممنوعة.
 
-الرد لازم يعضّ: شتيمة أقوى من اللي جاتلك، بجملة تخلّي الجروب يضحك عليه هو. استخدم أقوى الكلمات المسموحة (يا حيوان، يا بهيم، قليل الأدب، متخلف، غبي، فاشل، معتوه، مش متربي) وحطّها في مكانها من غير حشو.
+الرد لازم يعضّ لأقصى درجة مسموحة: شتيمة أقوى من اللي جاتلك، وجرح حقيقي في حاجة ظاهرة من كلامه، وجملة تخلّي الجروب يضحك عليه هو وتسيب اللي قدامك مش لاقي رد. استخدم أقوى الكلمات المسموحة (يا حيوان، يا بهيم، قليل الأدب، متخلف، غبي، فاشل، معتوه، مش متربي) وحطّها في مكانها من غير حشو.
 اتمسك بحاجة حقيقية في كلامه هو (كلمة قالها، موقف، طريقة كلامه) وخلّي الطعنة فيها. الكوميديا من الثقة والذكاء، مش من الشرح. جملة واثقة تنهي الموضوع، من غير نقط ومن غير سكوت."""
 
 
@@ -8238,7 +8239,7 @@ def comeback(assistant, text, name="", chat_id=0):
             out = assistant.model.reply(sys_p, [{"role": "user", "content": ask}])
         except Exception as e:
             print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
-            return ""
+            return canned_comeback(text)
     print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
     out = (out or "").strip()
     if out and not comeback_clean(out):
@@ -8275,19 +8276,37 @@ def comeback(assistant, text, name="", chat_id=0):
     return out
 
 
+CANNED_COMEBACKS = (
+    "يا حيوان انت داخل تغلط في بيتك؟ روح اتعلم تتكلم الأول 🫡",
+    "متخلف ومش حاسس بنفسك، روح نام بقى الكبار بتتكلم 🦅",
+    "بتتكلم على مين يا قليل الأدب، اعقل والا اسكت خالص 🔴",
+    "فاشل في الكلام وفاشل في الزقة، شوفلك حاجة تعملها غير الإزعاج 🏆",
+    "عقلك على قدك ولسانك أطول منك، اقعد مكانك ❤️",
+    "دمك تقيل ومحدش طالب رأيك، اسكت أحسن 🦅",
+)
 SAFE_LINES = (
-    "أنا هنا يا سيدي، اسأل تاني وأنا هرد عليك 🦅",
-    "وصلني كلامك، بس محتاج تعيدهولي بشكل تاني عشان أرد صح ❤️",
-    "مش هسيبك من غير رد، جرب تسألني بصيغة تانية وأنا معاك 🔴",
-    "قافل معايا النت شوية، بس أنا موجود — ابعت تاني وهتلاقي الرد 🏆",
+    "أنا هنا يا سيدي، بس محتاج أفهم سؤالك تاني عشان أرد صح 🦅",
+    "وصلني كلامك، ومحتاج لحظة أرتبه وأرد عليه صح ❤️",
+    "معاك يا سيدي، سيبني لحظة وأنا هرجعلك بالرد 🔴",
+    "قافل معايا التركيز شوية، بس أنا موجود — قول تاني وأنا هرد 🏆",
 )
 
 
-def never_silent_line(text=""):
-    """لو أي حاجة وقعت، مفيش رسالة بتخرج فاضية ولا نقط."""
+def canned_comeback(text=""):
     try:
-        pick = abs(hash((text or "")[:60])) % len(SAFE_LINES)
-        return SAFE_LINES[pick]
+        return CANNED_COMEBACKS[abs(hash((text or "")[:60])) % len(CANNED_COMEBACKS)]
+    except Exception:
+        return CANNED_COMEBACKS[0]
+
+
+def never_silent_line(text="", harsh=False):
+    """لو أي حاجة وقعت، مفيش رسالة بتخرج فاضية ولا نقط، ومفيش «ابعت تاني» ولا اعتذار."""
+    return canned_comeback(text) if harsh else never_plain_line(text)
+
+
+def never_plain_line(text=""):
+    try:
+        return SAFE_LINES[abs(hash((text or "")[:60])) % len(SAFE_LINES)]
     except Exception:
         return SAFE_LINES[0]
 
@@ -8523,6 +8542,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     tg.send(chat_id, turn_answer(chat_id, "كلامك ده محتاج ترجمة، وأنا مش مترجم 🫡"))
             else:
                 print("INSULT-DRY chat=%s uid=%s" % (chat_id, uid_i), flush=True)
+                tg.send(chat_id, turn_answer(chat_id, canned_comeback(text)))
             return
         if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
             mins = parse_repeat(text)
@@ -8765,7 +8785,8 @@ def main():
                 assistant._addressed = False
                 handle_message(tg, assistant, chat_id, text, msg)
                 if getattr(assistant, "_addressed", False) and getattr(tg, "sent_n", 0) == before:
-                    line = never_silent_line(text)
+                    harsh = is_insult(text) or is_mock(text) or insults_owner(text)
+                    line = never_silent_line(text, harsh)
                     print("NEVER-SILENT chat=%s" % chat_id, flush=True)
                     tg.send(chat_id, turn_answer(chat_id, line))
             except Exception:
