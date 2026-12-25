@@ -3622,7 +3622,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "speed-1"
+BUILD = "speed-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8878,6 +8878,17 @@ def strip_junk(out):
         return out or ""
 
 
+FAMILY_TOKENS = ("عيلتك", "عيلته", "عيلتها", "اسرتك", "امك", "ابوك", "اختك", "اخوك", "اهلك", "اصلك",
+                 "عرقك", "نسبك", "جدك", "جدتك", "خالتك", "عمتك", "مربيك", "ربيتك", "رباك", "ورثت",
+                 "ورثها", "وراثه", "ابوك", "امه", "ابوه")
+
+
+def family_hit(out):
+    """أي كلمة عن أسرته أو أصله — بالكلمة الكاملة عشان مفيش لخبطة مع كلام عادي."""
+    toks = set(norm_ins(out or "").replace("،", " ").split())
+    return any(t in toks for t in FAMILY_TOKENS)
+
+
 def comeback_clean(out):
     t = _norm_name(out or "")
     raw = out or ""
@@ -8886,6 +8897,8 @@ def comeback_clean(out):
     if any(b in t for b in COMEBACK_BAD):
         return False
     if any(w in raw for w in EXPLICIT_WORDS) or EXPLICIT_RE.search(raw or ""):
+        return False
+    if family_hit(raw):
         return False
     if any(w in raw for w in SOFT_WORDS):
         return False
