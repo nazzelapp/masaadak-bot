@@ -3738,7 +3738,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "rival-2"
+BUILD = "rival-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -9362,12 +9362,32 @@ def rival_allowed(chat_id, msg):
         return True
 
 
-def rival_jab(assistant, text, name=""):
+RIVAL_CANNED = (
+    "بوت بيقول كلام محفوظ ومش فاهم حاجة 😂 أنا هنا لو محتاج رد حقيقي 🦅",
+    "ردك ده كوبي بيست من غير ما تفهم السؤال يا صاحبي، سيبها للمحترفين 🦅",
+    "بطيء وسطحي، ده اسمه رد؟ ده اسمه تأخير في صيغة كلام 😂",
+    "كل كلامك نسخ ولزق، أنا بفكر قبل ما أرد وانت بتدور على الرد 🐒",
+)
+
+
+def rival_jab(assistant, text, name="", raw_out=None):
     ask = "البوت التاني (%s) كتب: %s\nرد عليه بسخرية قصيرة." % (name or "بوت", (text or "")[:200])
     out = fast_model_call(assistant, RIVAL_SYS, ask, timeout=6)
     out = strip_junk((out or "").strip())
+    if raw_out is not None:
+        raw_out.append(out)
     if not out or not comeback_clean(out):
-        out = "بوت بيقول كلام محفوظ ومش فاهم حاجة 😂 أنا هنا لو محتاج رد حقيقي 🦅"
+        try:
+            out2 = fast_model_call(assistant, RIVAL_SYS + "\nمن غير أي كلمة خارجة، سخرية نظيفة بس.",
+                                   ask, timeout=5)
+            out2 = strip_junk((out2 or "").strip())
+            if raw_out is not None:
+                raw_out.append(out2)
+            if out2 and comeback_clean(out2):
+                return out2
+        except Exception:
+            pass
+        return RIVAL_CANNED[abs(hash((text or "")[:40])) % len(RIVAL_CANNED)]
     return out
 
 
