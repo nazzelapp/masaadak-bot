@@ -452,7 +452,7 @@ class Store:
 
     def restore_from_turso(self):
         """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
-        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings", "group_notes", "person_notes"]
+        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings", "group_notes", "person_notes", "group_log"]
         for table in tables:
             try:
                 local = self.db._conn.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
@@ -2350,7 +2350,9 @@ def random_reciter(exclude=""):
 # ======================================================================
 """المخ: بيكلم موديل مجاني (Gemini أو Groq) من غير أي مكتبة خارجية، بـ urllib بس."""
 import json
+import queue as _q
 import re
+import threading
 import time
 
 
@@ -2420,6 +2422,41 @@ def wants_strong(text):
 
 RETRY_STATUS = (429, 500, 502, 503, 504)
 FATAL_STATUS = (400, 401, 403)
+
+
+def _bounded_stream(gen, first_deadline=20.0, total_deadline=55.0):
+    """بيسحب من ستريم الموديل بحد زمني. لو الاتصال اتعلّق من غير ما يبعت أول كلمة،
+    بنرفع TimeoutError عشان نروح لمزود تاني — بدل ما الرد يعلّق دقايق."""
+    q = _q.Queue()
+
+    def pump():
+        try:
+            for piece in gen:
+                q.put(("p", piece))
+        except Exception as e:  # الخطأ بيتبعت للمستهلك عشان يتعامل معاه
+            q.put(("e", e))
+        finally:
+            q.put(("end", None))
+
+    threading.Thread(target=pump, daemon=True).start()
+    start = time.time()
+    got = False
+    while True:
+        left_total = total_deadline - (time.time() - start)
+        if left_total <= 0:
+            raise TimeoutError("stream total deadline")
+        wait = first_deadline if not got else min(left_total, 15.0)
+        try:
+            kind, val = q.get(timeout=wait)
+        except _q.Empty:
+            raise TimeoutError("stream first-token deadline" if not got else "stream idle deadline")
+        if kind == "p":
+            got = True
+            yield val
+        elif kind == "e":
+            raise val
+        else:
+            return
 
 
 class ModelError(Exception):
@@ -2645,7 +2682,7 @@ class Model:
                         OPENROUTER_URL, self.openrouter_key, model, system, messages,
                         {"HTTP-Referer": "https://masaadak.local", "X-Title": "masaadak"},
                     )
-                for piece in gen:
+                for piece in _bounded_stream(gen):
                     if first:
                         print("STREAM provider=%s model=%s first=%dms" % (provider, model, int((time.time() - t0) * 1000)), flush=True)
                         first = False
@@ -3481,6 +3518,7 @@ import datetime
 import http.server
 import json
 import os
+import queue as _queue
 import sys
 import threading
 import time
@@ -3943,7 +3981,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "dlfix-1"
+BUILD = "pollfix-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8958,8 +8996,29 @@ def keep_typing(tg, chat_id, stop_event, every=4, max_seconds=120):
 # ---------------------------------------------------------------- إبقاء الخدمة صاحية
 HEARTBEAT = {"ok_at": time.time(), "polls": 0, "errors": 0, "update_errors": 0, "started": time.time()}
 
+# طابور الشغل: الاستقبال بيفضل شغال، والمعالجة بتحصل في ثريد واحد بالترتيب.
+WORK_Q = _queue.Queue(maxsize=200)
 
-def heartbeat_loop(interval=60, stall=180):
+
+def work_loop():
+    """ثريد المعالجة. لو رد واخد وقت طويل، الاستقبال بيكمل عادي والرسايل بتتصف."""
+    while True:
+        job = WORK_Q.get()
+        if job is None:
+            continue
+        t0 = time.time()
+        try:
+            job()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            WORK_Q.task_done()
+            dt = time.time() - t0
+            if dt > 5:
+                print("WORK-DONE took=%ds queued=%d" % (int(dt), WORK_Q.qsize()), flush=True)
+
+
+def heartbeat_loop(interval=60, stall=300):
     """سطر كل دقيقة + لو الاستقبال وقف: نطلّع البروسيس عشان Render يقومه من جديد."""
     while True:
         try:
@@ -10303,6 +10362,7 @@ def main():
     threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
     print("self-ping on %s" % self_url, flush=True)
     threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat").start()
+    threading.Thread(target=work_loop, daemon=True, name="work").start()
     threading.Thread(target=repeats_loop, args=(tg, db), daemon=True, name="repeats").start()
     print("repeats on", flush=True)
     print("heartbeat on", flush=True)
@@ -10339,88 +10399,95 @@ def main():
                 db.set_setting("poll_offset", str(offset))
             except Exception:
                 pass
-            cq = u.get("callback_query")
-            if cq:
-                try:
-                    handle_callback(tg, assistant, cq)
-                except Exception:
-                    traceback.print_exc()
-                continue
-            msg = u.get("message") or u.get("edited_message") or {}
             try:
-                _cc = (msg.get("chat") or {}).get("id")
-                if _cc is not None:
-                    OUT_EXEMPT[int(_cc)] = OUT_EXEMPT.get(int(_cc), 0) + 2
+                WORK_Q.put_nowait(lambda u=u: _handle_update(tg, assistant, db, u))
             except Exception:
-                pass
-            try:
-                _cid = (msg.get("chat") or {}).get("id")
-                if _cid is not None and TG_MUTED.pop(int(_cid), None):
-                    print("TG-UNMUTE chat=%s on inbound" % _cid, flush=True)
-            except Exception:
-                pass
-            text = (msg.get("text") or "").strip()
-            chat_id = (msg.get("chat") or {}).get("id")
-            if not chat_id:
-                continue
-            if not text:
-                cap = msg.get("caption") or ""
-                try:
-                    if handle_image(tg, assistant, chat_id, msg, cap):
-                        continue
-                except Exception:
-                    traceback.print_exc()
-                    tg.send(chat_id, "حصل خطأ وأنا بقرا الصورة. جرّب تاني.")
-                    continue
-                if msg.get("document") or msg.get("voice") or msg.get("audio"):
-                    tg.send(chat_id, "وصلني الملف 🧩 بس لسه مش بقدر أقرا الملفات — جاي في التحديث اللي بعده.")
-                continue
-            # صاحب البوت: أول حساب يكلمه في الخاص. في الجروبات كل واحد ليه ذاكرته.
-            user_id = (msg.get("from") or {}).get("id") or chat_id
-            chat_type = (msg.get("chat") or {}).get("type") or "private"
-            is_group = chat_type in ("group", "supergroup")
-            if assistant.owner_id is None and not is_group:
-                assistant.owner_id = chat_id
-                db.set_setting("owner_id", chat_id)
-                print("اتقفل على الحساب %s" % chat_id)
-            mem = chat_id if not is_group else -abs(int(user_id))
-            if assistant.owner_id and not getattr(assistant, "_admin_cmds_done", False):
-                try:
-                    # نطاق الشات بيغطي النطاق العام: القايمة الكاملة + أمر المسؤول، مش أمر المسؤول لوحده
-                    tg.call("setMyCommands", {
-                        "commands": [{"command": c, "description": d} for c, d in list(COMMANDS) + list(ADMIN_COMMANDS)],
-                        "scope": {"type": "chat", "chat_id": assistant.owner_id},
-                    })
-                    assistant._admin_cmds_done = True
-                    print("ADMIN-CMDS set for %s" % assistant.owner_id, flush=True)
-                except Exception:
-                    traceback.print_exc()
-            try:
-                db.touch_chat(chat_id, "group" if is_group else "private")
-            except Exception:
-                traceback.print_exc()
-            assistant.scope_mem = mem
-            assistant.scope_chat = chat_id
-            assistant.scope_uid = user_id
-            assistant.scope_name = (msg.get("from") or {}).get("first_name") or ""
-            try:
-                _rt = msg.get("reply_to_message") or {}
-                assistant.scope_reply = ((_rt.get("from") or {}).get("first_name") or "", (_rt.get("text") or "")[:200])
-            except Exception:
-                assistant.scope_reply = None
-            assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
-            try:
-                before = getattr(tg, "sent_n", 0)
-                assistant._addressed = False
-                handle_message(tg, assistant, chat_id, text, msg)
-                if getattr(assistant, "_addressed", False) and getattr(tg, "sent_n", 0) == before:
-                    harsh = is_insult(text) or is_mock(text) or insults_owner(text)
-                    line = never_silent_line(text, harsh)
-                    print("NEVER-SILENT chat=%s" % chat_id, flush=True)
-                    tg.send(chat_id, turn_answer(chat_id, line))
-            except Exception:
-                traceback.print_exc()
-                tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
+                print("WORKQ-FULL drop update=%s" % u.get("update_id"), flush=True)
+
+def _handle_update(tg, assistant, db, u):
+    """معالجة تحديث واحد — بتشتغل في ثريد لوحده عشان الاستقبال مايقفش أبداً."""
+    cq = u.get("callback_query")
+    if cq:
+        try:
+            handle_callback(tg, assistant, cq)
+        except Exception:
+            traceback.print_exc()
+        return
+    msg = u.get("message") or u.get("edited_message") or {}
+    try:
+        _cc = (msg.get("chat") or {}).get("id")
+        if _cc is not None:
+            OUT_EXEMPT[int(_cc)] = OUT_EXEMPT.get(int(_cc), 0) + 2
+    except Exception:
+        pass
+    try:
+        _cid = (msg.get("chat") or {}).get("id")
+        if _cid is not None and TG_MUTED.pop(int(_cid), None):
+            print("TG-UNMUTE chat=%s on inbound" % _cid, flush=True)
+    except Exception:
+        pass
+    text = (msg.get("text") or "").strip()
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id:
+        return
+    if not text:
+        cap = msg.get("caption") or ""
+        try:
+            if handle_image(tg, assistant, chat_id, msg, cap):
+                return
+        except Exception:
+            traceback.print_exc()
+            tg.send(chat_id, "حصل خطأ وأنا بقرا الصورة. جرّب تاني.")
+            return
+        if msg.get("document") or msg.get("voice") or msg.get("audio"):
+            tg.send(chat_id, "وصلني الملف 🧩 بس لسه مش بقدر أقرا الملفات — جاي في التحديث اللي بعده.")
+        return
+    # صاحب البوت: أول حساب يكلمه في الخاص. في الجروبات كل واحد ليه ذاكرته.
+    user_id = (msg.get("from") or {}).get("id") or chat_id
+    chat_type = (msg.get("chat") or {}).get("type") or "private"
+    is_group = chat_type in ("group", "supergroup")
+    if assistant.owner_id is None and not is_group:
+        assistant.owner_id = chat_id
+        db.set_setting("owner_id", chat_id)
+        print("اتقفل على الحساب %s" % chat_id)
+    mem = chat_id if not is_group else -abs(int(user_id))
+    if assistant.owner_id and not getattr(assistant, "_admin_cmds_done", False):
+        try:
+            # نطاق الشات بيغطي النطاق العام: القايمة الكاملة + أمر المسؤول، مش أمر المسؤول لوحده
+            tg.call("setMyCommands", {
+                "commands": [{"command": c, "description": d} for c, d in list(COMMANDS) + list(ADMIN_COMMANDS)],
+                "scope": {"type": "chat", "chat_id": assistant.owner_id},
+            })
+            assistant._admin_cmds_done = True
+            print("ADMIN-CMDS set for %s" % assistant.owner_id, flush=True)
+        except Exception:
+            traceback.print_exc()
+    try:
+        db.touch_chat(chat_id, "group" if is_group else "private")
+    except Exception:
+        traceback.print_exc()
+    assistant.scope_mem = mem
+    assistant.scope_chat = chat_id
+    assistant.scope_uid = user_id
+    assistant.scope_name = (msg.get("from") or {}).get("first_name") or ""
+    try:
+        _rt = msg.get("reply_to_message") or {}
+        assistant.scope_reply = ((_rt.get("from") or {}).get("first_name") or "", (_rt.get("text") or "")[:200])
+    except Exception:
+        assistant.scope_reply = None
+    assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
+    try:
+        before = getattr(tg, "sent_n", 0)
+        assistant._addressed = False
+        handle_message(tg, assistant, chat_id, text, msg)
+        if getattr(assistant, "_addressed", False) and getattr(tg, "sent_n", 0) == before:
+            harsh = is_insult(text) or is_mock(text) or insults_owner(text)
+            line = never_silent_line(text, harsh)
+            print("NEVER-SILENT chat=%s" % chat_id, flush=True)
+            tg.send(chat_id, turn_answer(chat_id, line))
+    except Exception:
+        traceback.print_exc()
+        tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
 
 
 if __name__ == "__main__":
