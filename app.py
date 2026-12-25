@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-1"
+BUILD = "lexicon-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7605,7 +7605,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         q = qs.get("q", [""])[0]
                         nm = qs.get("n", ["محمد"])[0]
                         t0 = time.time()
-                        rep = comeback(assistant, q, nm, int(qs.get("c", ["0"])[0] or 0))
+                        rep = comeback(assistant, q, nm, int(qs.get("c", ["0"])[0] or 0), int(qs.get("u", ["0"])[0] or 0))
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "insult": is_insult(q), "reply": rep}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
@@ -8180,7 +8180,7 @@ LEXICON = {
              "ابن الحرام", "ابن الجزمه", "قليل الادب", "مش متربي", "بوقك", "جزمتك"),
     "دين": ("كافر", "ملحد", "يلعن", "دينك", "ربنا", "حسبي"),
     "تقليل": ("كلامك فاضي", "ردك وحش", "مش محتاجينك", "اسكت", "بلا بوت", "فكك", "مش عارف تجاوب",
-              "بتهرج", "مبتفهمش", "مش بتفهم"),
+              "بتهرج", "مبتفهمش", "مش بتفهم", "خخ", "يخ"),
     "تهديد": ("هكسرك", "هضربك", "هعمل فيك", "هبلغ عنك", "هقفل حسابك", "هعلمك"),
     "سخريه": ("شكرا على الاجابه", "جامد يا بطل", "برافو عليك", "تسلم ايدك يا فنان", "بجد انت عبقري",
               "الله ينور عليك يا نجم"),
@@ -8351,7 +8351,46 @@ def is_mock(text):
     return False
 
 
-def comeback(assistant, text, name="", chat_id=0):
+def ins_day_key(chat_id, uid):
+    return "ins:%s:%s:%s" % (chat_id, uid, datetime.datetime.now().strftime("%Y-%m-%d"))
+
+
+def ins_bump(assistant, chat_id, uid):
+    """كام مرة شتم النهاردة؟"""
+    try:
+        k = ins_day_key(chat_id, uid)
+        n = int(assistant.db.get_setting(k) or 0) + 1
+        assistant.db.set_setting(k, str(n))
+        return n
+    except Exception:
+        return 1
+
+
+def ins_lines_get(assistant, chat_id, uid):
+    try:
+        return json.loads(assistant.db.get_setting("insl:%s:%s:%s" % (
+            chat_id, uid, datetime.datetime.now().strftime("%Y-%m-%d"))) or "[]")
+    except Exception:
+        return []
+
+
+def ins_lines_add(assistant, chat_id, uid, line):
+    try:
+        k = "insl:%s:%s:%s" % (chat_id, uid, datetime.datetime.now().strftime("%Y-%m-%d"))
+        lines = ins_lines_get(assistant, chat_id, uid) + [line[:120]]
+        assistant.db.set_setting(k, json.dumps(lines[-15:], ensure_ascii=False))
+    except Exception:
+        pass
+
+
+LEVEL_HINT = {
+    1: "المستوى الأول: رد تقيل وواثق، شتيمتين.",
+    2: "المستوى التاني: أقسى وأوقح من اللي قبله، وقلة أدب واضحة، شتيمتين.",
+    3: "المستوى التالت (الأقصى المسموح): أقصى قسوة ووقاحة داخل الحدود، إهانة صريحة وشتيمتين، واقفل الموضوع.",
+}
+
+
+def comeback(assistant, text, name="", chat_id=0, uid=0):
     """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
     cat, tok = classify_insult(text)
     cat_hint = {"حيوان": "شتيمة حيوان: رد بوصف حيواني أقسى وأذكى",
@@ -8378,6 +8417,17 @@ def comeback(assistant, text, name="", chat_id=0):
     ang = COMEBACK_ANGLES[abs(hash((text or "") + str(time.time()))) % len(COMEBACK_ANGLES)]
     ln = "ردّك سطر واحد قصير" if int(time.time()) % 3 else "ردّك سطرين بس، بضحكة في الآخر"
     sys_p = sys_p + "\nالزاوية المطلوبة دلوقتي: " + ang + ". " + ln + "."
+    level = 3
+    today_lines = []
+    try:
+        if uid:
+            level = min(3, max(1, ins_bump(assistant, chat_id, uid)))
+            today_lines = ins_lines_get(assistant, chat_id, uid)
+    except Exception:
+        pass
+    sys_p = sys_p + "\n" + LEVEL_HINT.get(level, LEVEL_HINT[3])
+    if today_lines:
+        sys_p = sys_p + "\nممنوع تكرر أي رد من دول (اتقالوا له النهاردة): " + " / ".join(t[:60] for t in today_lines[-6:])
     prev = RECENT_COMEBACKS.get(int(chat_id or 0)) or []
     if prev:
         sys_p = sys_p + "\nممنوع تقرب من أي فكرة من دي، هات زاوية ونكتة مختلفة تماماً: " + " / ".join(p[:60] for p in prev[-3:])
@@ -8408,7 +8458,7 @@ def comeback(assistant, text, name="", chat_id=0):
         except Exception:
             out = COMEBACK_SAFE
         print("COMEBACK-MS2 ms=%d" % int((time.time() - t0) * 1000), flush=True)
-    if out and prev and too_close(out, prev):
+    if out and (too_close(out, prev or []) or too_close(out, today_lines or [])):
         print("COMEBACK-SIM-RETRY", flush=True)
         try:
             out3 = assistant.model._reply_fast(
@@ -8420,6 +8470,11 @@ def comeback(assistant, text, name="", chat_id=0):
             pass
     if not out or out in ("...", "…"):
         return ""
+    try:
+        if uid:
+            ins_lines_add(assistant, chat_id, uid, out)
+    except Exception:
+        pass
     try:
         RECENT_COMEBACKS.setdefault(int(chat_id or 0), []).append(out[:120])
         RECENT_COMEBACKS[int(chat_id or 0)] = RECENT_COMEBACKS[int(chat_id or 0)][-6:]
@@ -8714,7 +8769,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         if is_insult(text) or is_mock(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
-                out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id)
+                out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id, uid_i)
                 if out:
                     tg.send(chat_id, turn_answer(chat_id, out))
                 else:
