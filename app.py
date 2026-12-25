@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-14"
+BUILD = "lexicon-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7450,6 +7450,30 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/lexprobe"):
+                import urllib.parse as _upl
+
+                qs = _upl.parse_qs(_upl.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cases = [c for c in (qs.get("q", [""])[0] or "").split("|") if c]
+                        out = {"ok": True, "cases": []}
+                        for c in cases:
+                            cat, tok = classify_insult(c)
+                            out["cases"].append({"text": c, "norm": norm_ins(c), "cat": cat,
+                                                 "token": tok, "insult": is_insult(c)})
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/askprobe"):
                 import urllib.parse as _up4
 
@@ -8124,6 +8148,86 @@ def is_reply_to_bot(msg, assistant):
     return False
 
 
+
+# ---------------------------------------------------------------- معجم الشتايم
+_DIAC = {"\u064B": "", "\u064C": "", "\u064D": "", "\u064E": "", "\u064F": "", "\u0650": "",
+         "\u0651": "", "\u0652": "", "\u0640": ""}
+_ARABIZI = {"7": "ح", "3": "ع", "9": "ص", "2": "ء", "5": "خ", "6": "ط", "4": "ث"}
+
+
+def norm_ins(text):
+    """تطبيع: شيل التشكيل والتطويل، وحّد الألف والياء والتاء، اجمع الحروف المكررة، حوّل الأربيزي."""
+    t = text or ""
+    for k, v in _DIAC.items():
+        t = t.replace(k, v)
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي").replace("ة", "ه")
+    t = "".join(_ARABIZI.get(ch, ch) for ch in t)
+    t = t.lower()
+    out = []
+    for ch in t:
+        if out and ch == out[-1] and ch not in " ":
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+LEXICON = {
+    "حيوان": ("كلب", "كلبه", "حمار", "حمير", "خروف", "جحش", "بغل", "تيس", "عجل", "بهيم", "حيوان", "دابه"),
+    "ذكاء": ("غبي", "اغبي", "اهبل", "هبل", "بليد", "معتوه", "متخلف", "فاشل", "مغفل", "عبيط", "خرف",
+             "مخك", "عقلك على قدك", "بتفهم بالراحه", "مش فاهم حاجه"),
+    "جسم": ("وسخ", "زفت", "خرا", "قرف", "ريحتك", "طيز", "زب", "كس", "عوره"),
+    "اسره": ("امك", "ابوك", "اختك", "اهلك", "مربيك", "ربيتك", "وراثه", "اصلك", "ابن الكلب",
+             "ابن الحرام", "ابن الجزمه", "قليل الادب", "مش متربي", "بوقك", "جزمتك"),
+    "دين": ("كافر", "ملحد", "يلعن", "دينك", "ربنا", "حسبي"),
+    "تقليل": ("كلامك فاضي", "ردك وحش", "مش محتاجينك", "اسكت", "بلا بوت", "فكك", "مش عارف تجاوب",
+              "بتهرج", "مبتفهمش", "مش بتفهم"),
+    "تهديد": ("هكسرك", "هضربك", "هعمل فيك", "هبلغ عنك", "هقفل حسابك", "هعلمك"),
+    "سخريه": ("شكرا على الاجابه", "جامد يا بطل", "برافو عليك", "تسلم ايدك يا فنان", "بجد انت عبقري",
+              "الله ينور عليك يا نجم"),
+    "شكل": ("شكلك", "وشك", "قرد", "خنزير"),
+    "هزار": ("يسطا انت بطيء", "انت بطيء", "انت ضعيف", "انت صغير", "انت لسه"),
+}
+LEX_CACHE = {}
+
+
+def _near(tok, root):
+    """قريب في الكتابة؟ (خطأ مطبعي أو حروف ممدودة)."""
+    try:
+        import difflib as _dl
+        return _dl.SequenceMatcher(None, tok, root).ratio() >= 0.82
+    except Exception:
+        return False
+
+
+def classify_insult(text):
+    """يرجّع (التصنيف، الكلمة اللي اتلقطت) — التصنيف بيوجه شكل الرد."""
+    raw = text or ""
+    t = norm_ins(raw)
+    if not t:
+        return ("", "")
+    toks = [w for w in t.replace("،", " ").replace("!", " ").replace("؟", " ").replace("?", " ").split() if w]
+    for cat, roots in LEXICON.items():
+        for root in roots:
+            r = norm_ins(root)
+            if len(r) <= 3:
+                if r in toks or (" " + r + " ") in (" " + t + " "):
+                    return (cat, root)
+            elif r in t:
+                return (cat, root)
+            else:
+                for w in toks:
+                    if len(w) >= 4 and abs(len(w) - len(r)) <= 3 and _near(w, r):
+                        return (cat, root)
+    return ("", "")
+
+
+def lex_hit(text):
+    cat, tok = classify_insult(text)
+    if cat:
+        print("INSULT-MATCH cat=%s tok=%s" % (cat, tok), flush=True)
+    return bool(cat)
+
+
 INSULT_HARD = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن الكلب", "ابن الحرام", "شرموط", "عرص", "خول",
                "متناك", "fuck", "shit", "bitch", "asshole")
 INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot",
@@ -8190,6 +8294,8 @@ def is_insult(text):
     upset = any(k in t for k in ("بجد زعلت", "زعلت منك", "مش ناقص", "بلاش هزار", "مش وقته", "اتكلم بجد"))
     if upset or len(raw) > 300:
         return False
+    if classify_insult(raw)[0]:
+        return True
     return any(k in t for k in INSULT_HARD) or any(k in t for k in INSULT_MILD)
 
 
@@ -8247,7 +8353,19 @@ def is_mock(text):
 
 def comeback(assistant, text, name="", chat_id=0):
     """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
-    ask = "الشخص (%s) قال: %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (name or "حد", (text or "")[:300])
+    cat, tok = classify_insult(text)
+    cat_hint = {"حيوان": "شتيمة حيوان: رد بوصف حيواني أقسى وأذكى",
+                "ذكاء": "شتيمة ذكاء: رد على غبائه هو بالدليل من كلامه",
+                "جسم": "شتيمة عن النضافة أو الجسم: اقلبه على منظره أو كلامه الوسخ",
+                "اسره": "شتيمة فيها أسرة: متلمسهاش أبداً، اضرب في تربيته هو وأدبه",
+                "دين": "كلام ديني: متلمسش الدين، اضرب في جهله وأدبه",
+                "تقليل": "بيقلل منك أو بيسكتك: وضّح إنه ولا حاجة وإن رأيه مش مطلوب",
+                "تهديد": "بيهددك: اسخر من قوته ومن جدوى التهديد",
+                "سخريه": "سخرية ملفوفة: اقلب السخرية عليه هو",
+                "شكل": "كلام عن الشكل: اضرب في شكله هو أو في أخلاقه",
+                "هزار": "هزار صحاب: رد خفيف يضحّك من غير جرح"}.get(cat, "")
+    ask = "الشخص (%s) قال: %s\nالتصنيف: %s. %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (
+        name or "حد", (text or "")[:300], cat or "شتيمة", cat_hint)
     sys_p = COMEBACK_SYS
     if chat_id:
         try:
