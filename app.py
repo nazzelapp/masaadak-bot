@@ -3497,6 +3497,7 @@ class Telegram:
         return self.call("getUpdates", {"offset": offset, "timeout": timeout}, timeout=timeout + 20)
 
     def send(self, chat_id, text, html=False):
+        text = plain_math(text)
         for chunk in split_text(text):
             params = turn_reply_to(chat_id, {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True})
             if html:
@@ -3619,7 +3620,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "quality-3"
+BUILD = "quality-4"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3671,6 +3672,16 @@ def is_real_question(text):
 def is_serious(text):
     t = (text or "")
     return any(w in t for w in SERIOUS_WORDS)
+
+
+def plain_math(text):
+    """بيشيل LaTeX عشان تليجرام يبان مظبوط."""
+    t = text or ""
+    for a, b in (("$\\pi$", "π"), ("\\pi", "π"), ("$\\times$", "×"), ("\\times", "×"),
+                 ("$\\div$", "÷"), ("\\div", "÷"), ("$\\sqrt", "√"), ("\\sqrt", "√"),
+                 ("^2", "²"), ("^3", "³"), ("**", ""), ("$", "")):
+        t = t.replace(a, b)
+    return t
 
 
 def turn_answer(chat_id, text, html_ok=False):
@@ -3908,7 +3919,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
             return cached
     hist_n = 6 if len(text or "") < 60 else 8  # سؤال قصير مش محتاج تاريخ طويل
     messages = assistant.db.history(mem, hist_n)
-    system = assistant.system_prompt(mem)
+    system = assistant.system_prompt(mem, text)
     try:
         if int(chat_id) < 0:
             seen = assistant.db.history(int(chat_id), 8)
@@ -6956,16 +6967,23 @@ class Assistant:
         return out
 
     # ---- الذاكرة كاملة في البرومبت ----
-    def system_prompt(self, chat_id):
+    def system_prompt(self, chat_id, text=""):
         facts = self.db.facts(chat_id)[-10:]
         memory = "\n".join("- %s" % text for _, text in facts) or "- (لسه فاضي)"
         # البروفايل بتاع صاحب البوت بس، ومش بيظهر لحد تاني في جروب
         profile = (self.db.get_setting("profile") or "") if getattr(self, "scope_owner", True) else ""
         extra = ("\n\nملخص عن صاحبك:\n" + profile) if profile else ""
-        return SYSTEM_PROMPT.format(
+        base = SYSTEM_PROMPT.format(
             now=clock_facts(),
             tools=TOOLS_SPEC,
         ) + extra + "\n\nحقائق محفوظة:\n" + memory + knowledge_block(self) + style_block(self, chat_id)
+        if text:
+            if is_serious(text):
+                base += "\n\nالرسالة دي جد أو حد متضايق: رد مساعد مباشر ومحدد، بدون هزار وبدون إيموجي، واسأله سؤال واحد لو محتاج تفصيل."
+            if is_real_question(text):
+                base += "\n\nده سؤال حقيقي: جاوب بدقة وبمثال عملي في سطرين أو تلاتة، ولو مش متأكد من رقم قول كده."
+            base += "\n\nممنوع LaTeX أو $ أو ** في الرد — اكتب المعادلات برموز بسيطة زي: مساحة الدايرة = π × نق²."
+        return base
 
     # ---- تنفيذ أداة ----
     PRIVATE_TOOLS = ("download_file", "set_reminder", "list_reminders", "remember", "forget")
@@ -7585,6 +7603,33 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         ans = assistant.model.reply(sysp, [{"role": "user", "content": q}])
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "answer": ans,
                                "prompt_chars": len(sysp), "has_ahly": "أهلاوي" in sysp}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/qprobe"):
+                import urllib.parse as _upq
+
+                qs = _upq.parse_qs(_upq.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        cid = int(qs.get("c", ["0"])[0] or 0)
+                        t0 = time.time()
+                        sysp = assistant.system_prompt(cid, q)
+                        hint = "long" if (len(q) > 220 or is_real_question(q)) else "short"
+                        rep = assistant.model.reply(sysp, [{"role": "user", "content": q}], hint=hint)
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q, "hint": hint,
+                               "serious": is_serious(q), "question": is_real_question(q),
+                               "reply": plain_math(rep)}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
