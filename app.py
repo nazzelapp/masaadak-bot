@@ -3738,7 +3738,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "offset-1"
+BUILD = "rival-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8018,6 +8018,31 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/rivalprobe"):
+                import urllib.parse as _upv
+
+                qs = _upv.parse_qs(_upv.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        cid = int(qs.get("c", ["-100"])[0] or -100)
+                        fake = {"message_id": int(time.time()) % 100000, "from": {"is_bot": True, "first_name": "بوت منافس"}}
+                        t0 = time.time()
+                        line = rival_jab(assistant, q, "بوت منافس")
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q,
+                               "allowed": rival_allowed(cid, fake), "reply": line}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/sendprobe"):
                 import urllib.parse as _ups
 
@@ -9295,10 +9320,99 @@ def service_once(chat_id, msg):
     return True
 
 
+
+# ---------------------------------------------------------------- بوت منافس في الجروب
+RIVAL_SYS = """انت حموكشة، أهلاوي صايع واثق. فيه بوت تاني بيرد في الجروب.
+رد بجملة واحدة قصيرة (سطر واحد) تسخر منه هو كبوت: بطء، ردود محفوظة، كلام فاضي، إنه مش فاهم.
+ممنوع: أي كلام عن مطوّره أو أسرته أو دينه، وأي سب فاحش. الهزار على البوت نفسه وبس.
+ممنوع تشتم حد من الناس. سطر واحد، مصري، دمه خفيف، ومن غير نقط."""
+RIVAL_TIMES = {}
+RIVAL_SEEN = set()
+RIVAL_QUIET = {}
+
+
+def is_self_bot(assistant, frm):
+    try:
+        me = (getattr(assistant, "bot_username", "") or "").lower()
+        un = (frm.get("username") or "").lower()
+        if me and un == me:
+            return True
+        return frm.get("id") == getattr(assistant, "bot_id", None)
+    except Exception:
+        return False
+
+
+def rival_allowed(chat_id, msg):
+    """جملة واحدة لكل رسالة، واتنين كل 10 دقايق، ومفيش حرب بوتات."""
+    try:
+        cid = int(chat_id)
+        now = time.time()
+        if now < (RIVAL_QUIET.get(cid) or 0):
+            return False
+        mid = (msg or {}).get("message_id")
+        if mid and (cid, mid) in RIVAL_SEEN:
+            return False
+        times = [t for t in RIVAL_TIMES.get(cid, []) if now - t < 600]
+        if len(times) >= 2:
+            print("RIVAL-CAP chat=%s" % cid, flush=True)
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def rival_jab(assistant, text, name=""):
+    ask = "البوت التاني (%s) كتب: %s\nرد عليه بسخرية قصيرة." % (name or "بوت", (text or "")[:200])
+    out = fast_model_call(assistant, RIVAL_SYS, ask, timeout=6)
+    out = strip_junk((out or "").strip())
+    if not out or not comeback_clean(out):
+        out = "بوت بيقول كلام محفوظ ومش فاهم حاجة 😂 أنا هنا لو محتاج رد حقيقي 🦅"
+    return out
+
+
+def handle_rival(tg, assistant, chat_id, text, msg):
+    """رد واحد على بوت تاني، وبعدها نسيبها."""
+    try:
+        frm = (msg or {}).get("from") or {}
+        if not rival_allowed(chat_id, msg):
+            return
+        reply_to = (msg or {}).get("reply_to_message") or {}
+        rt_from = reply_to.get("from") or {}
+        final_word = bool(rt_from.get("is_bot") and is_self_bot(assistant, rt_from))
+        if final_word and (RIVAL_TIMES.get(int(chat_id)) or []):
+            RIVAL_QUIET[int(chat_id)] = time.time() + 1800
+            print("RIVAL-FINAL chat=%s" % chat_id, flush=True)
+        RIVAL_TIMES.setdefault(int(chat_id), []).append(time.time())
+        mid = (msg or {}).get("message_id")
+        if mid:
+            RIVAL_SEEN.add((int(chat_id), mid))
+        line = rival_jab(assistant, text, frm.get("first_name") or frm.get("username") or "")
+        tg.send(chat_id, turn_answer(chat_id, line))
+        print("RIVAL-JAB chat=%s" % chat_id, flush=True)
+        # لو البوت التاني رد على سؤال إنسان، نجاوب السؤال نفسه كمان
+        try:
+            if rt_from and not rt_from.get("is_bot"):
+                q = (reply_to.get("text") or "").strip()
+                if q and is_real_question(q):
+                    ans = assistant.handle(chat_id, q)
+                    if ans:
+                        tg.send(chat_id, turn_answer(chat_id, ans))
+        except Exception:
+            pass
+    except Exception:
+        print("RIVAL-ERR", flush=True)
+        traceback.print_exc()
+
+
 def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
     turn_set(chat_id, msg)
+    _frm = (msg or {}).get("from") or {}
+    if _frm.get("is_bot") and not is_self_bot(assistant, _frm):
+        if int(chat_id) < 0:
+            handle_rival(tg, assistant, chat_id, text, msg)
+        return
     print("MSG chat=%s: %s" % (chat_id, text[:120]), flush=True)
     # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
     stop_typing = threading.Event()
