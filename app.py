@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "specific-3"
+BUILD = "specific-4"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3955,6 +3955,9 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     if not answer:
         answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
     try:
+        if any(w in (answer or "") for w in MORAL_WORDS):
+            log_lex_miss(assistant, chat_id, text, "lecture-in-reply")
+            answer = "مش هقعد أشرحلك أصول، اللي انت قلته ده مش كلام ناس بتفهم 🤷"
         if not is_insult(text) and not is_mock(text):
             if any(w in (answer or "") for w in SOFT_WORDS + MORAL_WORDS):
                 log_lex_miss(assistant, chat_id, text, "reply-sounds-like-apology")
@@ -8481,6 +8484,27 @@ def ins_lines_get(assistant, chat_id, uid):
         return []
 
 
+def chat_lines_add(assistant, chat_id, line):
+    try:
+        k = "inslc:%s:%s" % (chat_id, datetime.datetime.now().strftime("%Y-%m-%d"))
+        try:
+            cur = json.loads(assistant.db.get_setting(k) or "[]")
+        except Exception:
+            cur = []
+        cur.append((line or "")[:120])
+        assistant.db.set_setting(k, json.dumps(cur[-30:], ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def chat_lines_get(assistant, chat_id):
+    try:
+        return json.loads(assistant.db.get_setting("inslc:%s:%s" % (
+            chat_id, datetime.datetime.now().strftime("%Y-%m-%d"))) or "[]")
+    except Exception:
+        return []
+
+
 def ins_lines_add(assistant, chat_id, uid, line):
     try:
         k = "insl:%s:%s:%s" % (chat_id, uid, datetime.datetime.now().strftime("%Y-%m-%d"))
@@ -8645,7 +8669,9 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
             tail = JAB_TAILS[abs(hash(out[:40])) % len(JAB_TAILS)]
             out = (out.rstrip(" .،") + "،" + tail).strip()
             print("COMEBACK-ONEJAB-PATCH", flush=True)
-    if out and (too_close(out, prev or []) or too_close(out, today_lines or [])):
+    chat_lines = chat_lines_get(assistant, chat_id)
+    if out and (too_close(out, prev or []) or too_close(out, today_lines or []) or too_close(out, chat_lines)):
+        print("COMEBACK-DUP-CHAT", flush=True)
         print("COMEBACK-SIM-RETRY", flush=True)
         try:
             out3 = assistant.model._reply_fast(
@@ -8660,6 +8686,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
     try:
         if uid:
             ins_lines_add(assistant, chat_id, uid, out)
+        chat_lines_add(assistant, chat_id, out)
     except Exception:
         pass
     try:
@@ -8673,12 +8700,12 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
 
 
 CANNED_COMEBACKS = (
-    "يا حيوان انت داخل تغلط في بيتك؟ روح اتعلم تتكلم الأول 🫡",
-    "متخلف ومش حاسس بنفسك، روح نام بقى الكبار بتتكلم 🦅",
-    "بتتكلم على مين يا قليل الأدب، اعقل والا اسكت خالص 🔴",
-    "فاشل في الكلام وفاشل في الزقة، شوفلك حاجة تعملها غير الإزعاج 🏆",
-    "عقلك على قدك ولسانك أطول منك، اقعد مكانك ❤️",
-    "دمك تقيل ومحدش طالب رأيك، اسكت أحسن 🦅",
+    "يا بهيم يا قليل الأدب، كلامك ده يتحكي في الشارع مش في جروب ناس بتفهم 🫡",
+    "يا معتوه يا مش متربي، جاي تفتح بوقك وانت آخرك تسمع وتقول حاضر 😝",
+    "يا حيوان يا فاشل، شكلك نسيت مين اللي بيعرف يتكلم هنا 🔴",
+    "يا متخلف يا دمك تقيل، كلامك ده محتاج ترجمة وانت محتاج تعيد التربية 🦅",
+    "يا بليد يا حقير، لو الغباء كان شغلانة كنت بقيت مدير عام 😂",
+    "يا جحش يا قليل الأدب، اسمك في الجروب بقى يعني إيه إزعاج 🏆",
 )
 SAFE_LINES = (
     "أنا هنا يا سيدي، بس محتاج أفهم سؤالك تاني عشان أرد صح 🦅",
@@ -8691,13 +8718,19 @@ SAFE_LINES = (
 CANNED_IDX = {}
 
 
-def canned_comeback(text="", chat_id=0):
+def canned_comeback(text="", chat_id=0, avoid=None):
     try:
         k = int(chat_id or 0)
-        i = CANNED_IDX.get(k, abs(hash((text or "")[:40])) % len(CANNED_COMEBACKS))
-        line = CANNED_COMEBACKS[i % len(CANNED_COMEBACKS)]
-        CANNED_IDX[k] = (i + 1) % len(CANNED_COMEBACKS)
-        return line
+        start = CANNED_IDX.get(k, abs(hash((text or "")[:40])) % len(CANNED_COMEBACKS))
+        avoid = avoid or []
+        for step in range(len(CANNED_COMEBACKS)):
+            i = (start + step) % len(CANNED_COMEBACKS)
+            line = CANNED_COMEBACKS[i]
+            if not too_close(line, avoid):
+                CANNED_IDX[k] = (i + 1) % len(CANNED_COMEBACKS)
+                return line
+        CANNED_IDX[k] = (start + 1) % len(CANNED_COMEBACKS)
+        return CANNED_COMEBACKS[start % len(CANNED_COMEBACKS)]
     except Exception:
         return CANNED_COMEBACKS[0]
 
@@ -8722,7 +8755,9 @@ EXPLICIT_WORDS = ("نيك", "بينيك", "منيك", "نياك", "شرموط", 
 EXPLICIT_RE = _re.compile(r"(?:^|[\s،,.!؟?])(كس|زب|طيز|عرص|خول|نيك)(?:$|[\s،,.!؟?])")
 CREATOR_BAN = ("خلقني", "اللي خلقني", "خلقنى", "خالقني", "ربنا خلقني")
 MORAL_WORDS = ("عيب", "خلينا في الاصول", "خلينا في الأصول", "الاصول", "الأصول", "الكلام ده مش حلو",
-               "اتكلم عدل", "اتكلم صح", "بلاش الكلام ده", "مش من اخلاقك", "مش من أخلاقك", "خليك محترم")
+               "اتكلم عدل", "اتكلم صح", "بلاش الكلام ده", "مش من اخلاقك", "مش من أخلاقك", "خليك محترم",
+               "مش هنجري ورا الالفاظ", "مش هنجري ورا الألفاظ", "بلاش الالفاظ دي", "بلاش الألفاظ دي",
+               "الالفاظ دي", "الألفاظ دي")
 SOFT_WORDS = ("يا حبيبي", "يا صاحبي", "يا عمنا", "آسف", "اسف", "حقك عليا", "مقصدي", "سامحني",
               "أعتذر", "اعتذر", "معلش", "يا غالي", "حبيبي")
 COMEBACK_SAFE = "كلامك ده يتحكي في البيت مش هنا، خد نفسك وارجع اتكلم عدل 🫡"
@@ -9012,7 +9047,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 out = owner_defense(assistant, text, (msg.get("from") or {}).get("first_name") or "")
                 tg.send(chat_id, turn_answer(chat_id, out or never_silent_line(text)))
             return
-        if is_insult(text) or is_mock(text):
+        loose_ins = (not is_insult(text)) and any(w in norm_ins(text) for w in WATCH_STEMS)
+        if is_insult(text) or is_mock(text) or loose_ins:
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
                 react_insult(tg, chat_id, msg)
@@ -9023,7 +9059,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     tg.send(chat_id, turn_answer(chat_id, "كلامك ده محتاج ترجمة، وأنا مش مترجم 🫡"))
             else:
                 print("INSULT-DRY chat=%s uid=%s" % (chat_id, uid_i), flush=True)
-                tg.send(chat_id, turn_answer(chat_id, canned_comeback(text, chat_id)))
+                tg.send(chat_id, turn_answer(chat_id, canned_comeback(text, chat_id, ins_lines_get(assistant, chat_id, uid_i))))
             return
         if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
             mins = parse_repeat(text)
