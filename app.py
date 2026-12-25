@@ -3620,7 +3620,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "quality-4"
+BUILD = "quality-5"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3949,7 +3949,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                     cooling = (time.time() - float(cool)) < 600  # ١٠ دقايق كول داون
                 except Exception:
                     cooling = False
-            hint = "long" if (not short or is_real_question(text)) else ("short" if not cooling else "")
+            hint = "long" if not short else ("short" if not cooling else "")
             for piece in assistant.model.stream(system, messages, hint=hint):
                 # المؤشر بيفضل شغال لحد ما الرد يخلص خالص — مش بيقف عند أول حرف
                 parts.append(piece)
@@ -7625,7 +7625,7 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         cid = int(qs.get("c", ["0"])[0] or 0)
                         t0 = time.time()
                         sysp = assistant.system_prompt(cid, q)
-                        hint = "long" if (len(q) > 220 or is_real_question(q)) else "short"
+                        hint = "long" if len(q) > 220 else "short"
                         rep = assistant.model.reply(sysp, [{"role": "user", "content": q}], hint=hint)
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q, "hint": hint,
                                "serious": is_serious(q), "question": is_real_question(q),
