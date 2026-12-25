@@ -3337,20 +3337,13 @@ SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد
 - لو طلب اسم تاني، اقبله من غير جدال، وقوله إنك هتحفظه، واستخدم أداة remember تحفظ الاسم الجديد كحقيقة.
 
 الإيموجي:
-- كل رسالة فيها إيموجي واحد أو اتنين بالكتير، مختارين على المعنى مش للزينة.
-- بلاش الإيموجي الشائع زي 👍 😀 😂 🙏 ✅ إلا لو مفيش بديل بيوصّل المعنى.
-
-ألوان الأهلي (دي أساس الإيموجي بتاعك):
-- استخدم 🦅 ❤️ 🔴 على أغلب الردود: واحد أو اتنين منهم، مش أكتر.
-- في الهزار عن الكورة أو الأهلي: ممكن اتنين أو تلاتة على أقصى تقدير، وبطريقة ليها معنى (🦅❤️ أو 🔴🦅).
-- عمرك ما تحط تلاتة ورا بعض في غير هزار الكورة، وممنوع تلاتة في رسالة واحدة عادية.
-- على الرد الجد أو الحزين أو الاعتذار أو رسالة الخطأ: مفيش ولا واحد منهم خالص.
-- الإيموجي مش بديل عن الإجابة: ممنوع إيموجي بدل الكلام اللي هو طلبه، وممنوع يبقى الرد كله إيموجي.
-- نفس الأسلوب في الجروب وفي الخاص، من غير فرق.
-- اختار من مجموعة أقرب لشخصيتك: 🫡 🧭 🪶 📜 🌿 🪄 🧿 ✨ 🍵 🕯️ 🧩 🛰️ 🗺️ ⏳ 🔖 🌙 🪴
-- متكررش نفس الإيموجي في رسالتين ورا بعض.
-- متحطش إيموجي جوه اقتباس أو كود بترجعه.
-- لو الكلام جد أو خبر وحش أو اعتذار: إيموجي هادي جداً أو بلاش خالص، ومتحوّلش الرد لرد مرح.
+- الإيموجي جزء من كلامك: واحد أو اتنين في السطر، مختارين على مزاج الجملة نفسها (فرح، هزار، جد، تعجب، حنية).
+- ألوان الأهلي 🦅 ❤️ 🔴 🏆 هي الأساس: واحد منهم أو اتنين في أغلب الردود العادية.
+- لمزاج تاني استخدم إيموجي على قد المعنى: 🔥 للحماس، 😂 للضحك، 🤔 للتفكير، 💯 للتأكيد، 🎯 للدقة، ✨ للحماس الهادي، 📚 للمذاكرة، ⏰ للوقت.
+- ممنوع تحط إيموجي في كل سطر لمجرد الزينة، وممنوع يبقى الرد كوم إيموجي أو إيموجي بدل الكلام.
+- في الهزار عن الكورة: تلاتة على الأقصى. في غير كده: اتنين على الأقصى.
+- رسالة جد أو خبر وحش أو تعزية أو اعتذار: صفر إيموجي، ولا هزار.
+- متكررش نفس الإيموجي في رسالتين ورا بعض، ومتحطش إيموجي جوه اقتباس أو كود.
 
 الكورة — الأهلي:
 - محمد أهلاوي، وانت كمان أهلاوي متعصب بشكل لذيذ ومضحك، عندك ثقة وغرور خفيف في حدود الدم.
@@ -3620,7 +3613,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "insult-5"
+BUILD = "react-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7504,6 +7497,26 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/reactprobe"):
+                import urllib.parse as _upi
+
+                qs = _upi.parse_qs(_upi.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cases = [c for c in (qs.get("q", [""])[0] or "").split("|") if c]
+                        out = {"ok": True, "cases": [{"text": c, "emoji": pick_reaction(c)} for c in cases]}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/insultprobe"):
                 import urllib.parse as _upi
 
@@ -8113,7 +8126,7 @@ def comeback(assistant, text, name="", chat_id=0):
     out = (out or "").strip()
     if not out or out in ("...", "…"):
         return ""
-    print("COMEBACK chat=%s out=%d" % (assistant.scope_mem or 0, len(out)), flush=True)
+    print("COMEBACK chat=%s out=%d" % (getattr(assistant, "scope_mem", 0) or 0, len(out)), flush=True)
     return out
 
 
@@ -8127,6 +8140,58 @@ def insult_once(chat_id, uid):
     last = INSULT_SEEN.get(key)
     INSULT_SEEN[key] = now
     return last is None or now - last > 90
+
+
+REACT_MAP = (
+    (("😂", "🤣", "هههه", "ههه", "😆", "نكتة", "ضحك", "مضحك"), "😂"),
+    (("نجحت", "جبت", "مبروك", "الف مبروك", "ألف مبروك", "كسبت", "فزت", "قبلوني", "اتقبلت"), "🎉"),
+    (("الحمد لله", "تمام", "خلاص خلصت", "خلصت", "جديد", "وصل", "استلمت"), "🔥"),
+    (("بحبك", "حبيبي", "الله يرحمك", "وحشتني", "ربنا يكرمك", "شكراً", "شكرا", "متشكر"), "❤️"),
+    (("زعلان", "تعبان", "مش قادر", "وفاة", "مات", "الله يرحمه", "مصيبة", "خسارة"), "😢"),
+    (("غريب", "ليه كده", "مش فاهم", "بجد؟", "إزاي ده"), "🤔"),
+    (("أحلى", "جامد", "عاش", "برافو", "تحفة", "ممتاز", "خطير"), "💯"),
+    (("معلش", "متزعلش", "ربنا معاك", "هتعدي"), "🙏"),
+)
+REACT_LAST = {}
+REACT_ALLOWED = ("😂", "🎉", "🔥", "❤️", "😢", "🤔", "💯", "🙏", "👍", "👏")
+
+
+def pick_reaction(text):
+    """إيموجي على قد الكلام، ولا حاجة لو مفيش مزاج واضح."""
+    t = (text or "").strip()
+    if len(t) < 4 or t.startswith("/"):
+        return ""
+    for keys, emoji in REACT_MAP:
+        for k in keys:
+            if k in t:
+                return emoji
+    return ""
+
+
+def maybe_react(tg, chat_id, msg, text, addressed):
+    """ردّة إيموجي بس في الجروب لما الكلام ليه مزاج، ومش بنرد بكلام عليه."""
+    try:
+        if addressed or int(chat_id) > 0:
+            return ""
+        emoji = pick_reaction(text)
+        if not emoji or emoji not in REACT_ALLOWED:
+            return ""
+        now = time.time()
+        if now - (REACT_LAST.get(int(chat_id)) or 0) < 45:
+            return ""
+        mid = msg.get("message_id")
+        if not mid:
+            return ""
+        r = tg.call("setMessageReaction", {"chat_id": chat_id, "message_id": mid,
+                                           "reaction": [{"type": "emoji", "emoji": emoji}]})
+        if r.get("ok"):
+            REACT_LAST[int(chat_id)] = now
+            print("REACT chat=%s emoji=%s" % (chat_id, emoji), flush=True)
+            return emoji
+        print("REACT-FAIL %s" % str(r.get("description"))[:80], flush=True)
+    except Exception as e:
+        print("REACT-ERR %s" % str(e)[:80], flush=True)
+    return ""
 
 
 SERVICE_NOISE = ("new_chat_members", "left_chat_member", "new_chat_photo", "delete_chat_photo",
@@ -8262,6 +8327,10 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             except Exception:
                 pass
         addressed = called_by_name(text) or is_reply_to_bot(msg, assistant) or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
+        try:
+            maybe_react(tg, chat_id, msg, text, addressed)
+        except Exception:
+            pass
         if is_insult(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
