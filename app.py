@@ -3577,7 +3577,7 @@ class Telegram:
         return self.call("getUpdates", {"offset": offset, "timeout": timeout}, timeout=timeout + 20)
 
     def send(self, chat_id, text, html=False):
-        text = plain_math(text)
+        text = plain_math(scrub(text))
         for chunk in split_text(text):
             params = turn_reply_to(chat_id, {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True})
             if html:
@@ -3700,7 +3700,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "race-1"
+BUILD = "buttons-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3778,6 +3778,21 @@ def is_real_question(text):
 def is_serious(text):
     t = (text or "")
     return any(w in t for w in SERIOUS_WORDS)
+
+
+SCRUB_RE = _re.compile(r"(MODEL_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|TELEGRAM_BOT_TOKEN|"
+                      r"chats/|/api/|\.env|Traceback \(most recent call last\)|app\.py)", _re.I)
+
+
+def scrub(text):
+    """مفيش مسار داخلي ولا اسم مفتاح ولا أثر خطأ يطلع لحد."""
+    t = text or ""
+    if SCRUB_RE.search(t):
+        print("SCRUB hit=%s" % SCRUB_RE.search(t).group(0)[:30], flush=True)
+        t = SCRUB_RE.sub("", t).strip()
+        if not t:
+            t = "حصلت حاجة عندي، جرّب تاني 🫡"
+    return t
 
 
 def plain_math(text):
@@ -4130,6 +4145,9 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     return answer
 
 
+CB_ERR_LAST = {}
+
+
 def handle_callback(tg, assistant, cq):
     """زراير تحت الرد: إعادة، تعديل، أو تبديل محادثة."""
     data = (cq.get("data") or "").strip()
@@ -4419,8 +4437,12 @@ def handle_callback(tg, assistant, cq):
             tg.send(chat_id, "رجعناك لمحادثة %d 📜 %s" % (n, title))
             return
     except Exception:
+        print("CALLBACK-FAIL data=%s" % str(data)[:80], flush=True)
         traceback.print_exc()
-        tg.send(chat_id, "الزرار مش شغال دلوقتي. جرّب /chats")
+        now = time.time()
+        if now - (CB_ERR_LAST.get(int(chat_id)) or 0) > 60:
+            CB_ERR_LAST[int(chat_id)] = now
+            tg.send(chat_id, "الزرار ده مش شغال عندي دلوقتي، ابعت الأمر تاني وأنا أنفذه 🫡")
 
 
 
@@ -9264,7 +9286,14 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send(chat_id, "ردّ على الرسالة اللي عايز تمسحها واكتب /del")
             return
         if text.startswith("/"):
-            reply = assistant.command(chat_id, text)
+            try:
+                reply = assistant.command(chat_id, text)
+            except Exception:
+                print("COMMAND-FAIL %s" % text[:60], flush=True)
+                traceback.print_exc()
+                reply = "الأمر ده مش ماشي عندي دلوقتي، جرّب تاني بعد شوية 🫡"
+            if not reply:
+                reply = "الأمر ده مش معروف عندي. اكتب /help وأنا أوريك اللي شغال 🦅"
             if reply:
                 if text.strip().split()[0].split("@")[0] == "/reminders":
                     kb = repeats_keyboard(assistant, tg, chat_id, (msg.get("from") or {}).get("id") or 0)
