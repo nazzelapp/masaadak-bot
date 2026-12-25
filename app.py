@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-4"
+BUILD = "lexicon-5"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8195,6 +8195,11 @@ LATIN_MAP = {"kalb": "كلب", "kelb": "كلب", "4lb": "كلب", "klb": "كلب
 LEX_CACHE = {}
 
 
+def skeleton(w):
+    """هيكل الكلمة: شيل حروف المد (ا و ي) — بيمسك الكتابة الممدودة زي «كولييب»."""
+    return "".join(ch for ch in (w or "") if ch not in "اوي")
+
+
 def _near(tok, root):
     """قريب في الكتابة؟ (خطأ مطبعي أو حروف ممدودة)."""
     try:
@@ -8226,6 +8231,8 @@ def classify_insult(text):
             else:
                 for w in toks:
                     if len(w) >= 4 and abs(len(w) - len(r)) <= 3 and _near(w, r):
+                        return (cat, root)
+                    if len(r) >= 3 and len(w) >= 3 and skeleton(w) == skeleton(r) and skeleton(w):
                         return (cat, root)
     return ("", "")
 
