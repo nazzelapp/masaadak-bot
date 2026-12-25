@@ -2603,8 +2603,63 @@ class Model:
                 uniq.append(item)
         return uniq
 
+
+    # ---- سباق المزودين: أول إجابة سليمة تكسب ----
+    def _one_call(self, provider, model, system, messages):
+        if provider == "groq":
+            return self._groq_call(model, system, messages)
+        if provider == "gemini":
+            return self._gemini_call(model, system, messages)
+        if provider == "openrouter":
+            return self._openrouter_call(model, system, messages)
+        raise ModelError("unknown provider")
+
+    def race(self, system, messages, hint="", timeout=9):
+        """بنبعت لكل المزودين المتاحين مرة واحدة، وأول رد سليم هو اللي يخرج."""
+        import concurrent.futures as _cf
+        cands = [c for c in self._candidates(hint) if _healthy(c[0] + ":" + c[1])]
+        seen, picks = set(), []
+        for provider, model in cands:
+            if provider not in seen:
+                seen.add(provider)
+                picks.append((provider, model))
+            if len(picks) >= 3:
+                break
+        if not picks:
+            raise ModelError("no providers")
+        ex = _cf.ThreadPoolExecutor(max_workers=len(picks))
+        futs = {}
+        try:
+            for provider, model in picks:
+                futs[ex.submit(self._one_call, provider, model, system, messages)] = (provider, model)
+            errors = []
+            for fut in _cf.as_completed(list(futs), timeout=timeout):
+                provider, model = futs[fut]
+                try:
+                    out = fut.result()
+                except Exception as e:
+                    errors.append("%s: %s" % (provider, str(e)[:80]))
+                    continue
+                if out and str(out).strip():
+                    for other in futs:
+                        if other is not fut:
+                            other.cancel()
+                    print("RACE-WIN provider=%s" % provider, flush=True)
+                    return str(out).strip()
+            raise ModelError(" | ".join(errors) or "race empty")
+        except _cf.TimeoutError:
+            raise ModelError("race timeout")
+        finally:
+            ex.shutdown(wait=False)
+
     def reply(self, system, messages, hint=""):
         """مزود واحد مجهول للعقل: نجرب بالترتيب، و503/429 بينقلنا للي بعده فورًا."""
+        try:
+            out = self.race(system, messages, hint=hint, timeout=9)
+            if out:
+                return out
+        except Exception as e:
+            print("REPLY-RACE-FALLBACK %s" % str(e)[:80], flush=True)
         cands = self._candidates(hint)
         for round_no in (1, 2):
             for provider, model in cands:
@@ -2628,6 +2683,12 @@ class Model:
         raise ModelError("all providers failed", status=503, friendly=friendly_for(503))
 
     def _reply_fast(self, system, messages):
+        try:
+            out = self.race(system, messages, timeout=8)
+            if out:
+                return out
+        except Exception as e:
+            print("RACE-FALLBACK %s" % str(e)[:80], flush=True)
         errors = []
         if self.provider == "groq":
             for model in ([self.model_name] if self.model_name else []) + [
@@ -3639,7 +3700,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "persona-1"
+BUILD = "race-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
