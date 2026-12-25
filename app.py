@@ -3616,7 +3616,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-7"
+BUILD = "nosilent-8"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7512,7 +7512,8 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         cases = [c for c in (qs.get("q", [""])[0] or "").split("|") if c]
                         out = {"ok": True, "cases": [{"text": c, "addressed": bool(called_by_name(c) or is_mock(c) or is_insult(c) or insults_owner(c)),
                                                       "mock": is_mock(c), "owner": insults_owner(c),
-                                                      "line": never_silent_line(c)} for c in cases]}
+                                                      "line_plain": never_silent_line(c, False),
+                                                      "line_harsh": never_silent_line(c, True)} for c in cases]}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
@@ -8244,7 +8245,7 @@ def comeback(assistant, text, name="", chat_id=0):
             print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
             return canned_comeback(text)
     print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
-    out = (out or "").strip()
+    out = strip_junk((out or "").strip())
     if out and not comeback_clean(out):
         print("COMEBACK-BAD-RETRY", flush=True)
         try:
@@ -8320,6 +8321,18 @@ COMEBACK_BAD = ("امك", "أمك", "ابوك", "أبوك", "اختك", "أخت�
 SOFT_WORDS = ("يا حبيبي", "يا صاحبي", "يا عمنا", "آسف", "اسف", "حقك عليا", "مقصدي", "سامحني",
               "أعتذر", "اعتذر", "معلش", "يا غالي", "حبيبي")
 COMEBACK_SAFE = "كلامك ده يتحكي في البيت مش هنا، خد نفسك وارجع اتكلم عدل 🫡"
+
+
+JUNK_RE = None
+
+
+def strip_junk(out):
+    """بيشيل أي حروف غريبة (عبري/صيني/كوري) بتطلع من الموديل أحياناً."""
+    try:
+        return "".join(ch for ch in (out or "")
+                       if not ("\u0590" <= ch <= "\u05FF" or "\u4E00" <= ch <= "\u9FFF" or "\uAC00" <= ch <= "\uD7AF"))
+    except Exception:
+        return out or ""
 
 
 def comeback_clean(out):
