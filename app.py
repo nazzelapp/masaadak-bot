@@ -3738,7 +3738,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "rival-1"
+BUILD = "rival-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8031,9 +8031,10 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         cid = int(qs.get("c", ["-100"])[0] or -100)
                         fake = {"message_id": int(time.time()) % 100000, "from": {"is_bot": True, "first_name": "بوت منافس"}}
                         t0 = time.time()
-                        line = rival_jab(assistant, q, "بوت منافس")
+                        raws = []
+                        line = rival_jab(assistant, q, "بوت منافس", raw_out=raws)
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q,
-                               "allowed": rival_allowed(cid, fake), "reply": line}
+                               "allowed": rival_allowed(cid, fake), "reply": line, "raw": raws}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
