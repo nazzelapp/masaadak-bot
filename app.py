@@ -3616,7 +3616,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-8"
+BUILD = "nosilent-9"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8318,6 +8318,9 @@ def never_plain_line(text=""):
 COMEBACK_BAD = ("امك", "أمك", "ابوك", "أبوك", "اختك", "أختك", "اصلك", "أصلك", "اهلك", "أهلك",
                 "ولاد", "مربيك", "ربيتك", "وراثة", "ابيض", "أبيض", "اسود", "أسود", "قذر", "حقير",
                 "كافر", "ملحد")
+EXPLICIT_WORDS = ("نيك", "بينيك", "منيك", "نياك", "شرموط", "شراميط", "عرص", "خول", "متناك",
+                  "طيز", "قحب", "عاهر", "قواد", "زب")
+EXPLICIT_RE = _re.compile(r"(?:^|[\s،,.!؟?])(كس|زب|طيز|عرص|خول|نيك)(?:$|[\s،,.!؟?])")
 SOFT_WORDS = ("يا حبيبي", "يا صاحبي", "يا عمنا", "آسف", "اسف", "حقك عليا", "مقصدي", "سامحني",
               "أعتذر", "اعتذر", "معلش", "يا غالي", "حبيبي")
 COMEBACK_SAFE = "كلامك ده يتحكي في البيت مش هنا، خد نفسك وارجع اتكلم عدل 🫡"
@@ -8341,6 +8344,8 @@ def comeback_clean(out):
     if not t:
         return False
     if any(b in t for b in COMEBACK_BAD):
+        return False
+    if any(w in raw for w in EXPLICIT_WORDS) or EXPLICIT_RE.search(raw or ""):
         return False
     if any(w in raw for w in SOFT_WORDS):
         return False
