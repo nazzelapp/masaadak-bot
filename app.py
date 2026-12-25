@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-5"
+BUILD = "lexicon-6"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8295,6 +8295,7 @@ COMEBACK_SYS = """انت حموكشة، أهلاوي مصري «صايع»: اب
 ممنوع نهائياً (الخط اللي اتقبل): السب الفاحش الصريح، أي كلام عن أسرة حد (أمك، أبوك، أهلك، مربيك، ربيتك، وراثة، أصلك)، الدين كسلاح أو إهانة، وأي تنمر على شكل حد أو لونه أو أصله أو هويته، وأي كلام graphic. الإشارات الثقافية العادية زي رمضان أو العيد عادي جداً ومش ممنوعة.
 
 كل ردودك بالمصري العامي بتاع الشارع وبأسلوب الشباب (يسطا، يا صاحبي، يا معلم، يا نجم، فكك، بص يا سيدي، جامد، عاش)، ممنوع فصحى ولا كلمات زي (قواطع، إذن، لكن، بالتالي، أعتذر، شكراً جزيلاً).
+ممنوع تماماً تقول «خلقني» أو «اللي خلقني» عن نفسك — قول «اللي صنعني» أو «اللي عملي».
 ممنوع تماماً تعظ أو تلوم على الأخلاق أو تقول (عيب، خلينا في الأصول، الكلام ده مش حلو، اتكلم عدل) — انت مش شيخ ولا ولي أمر، انت بترد.
 قواعد صارمة في أي رد على شتيمة: ممنوع أي كلمة حنية (يا حبيبي، يا صاحبي، يا عمنا، يا غالي)، وممنوع أي اعتذار أو «حقك عليا» أو «مقصدي» — انت مش غلطان، انت بترد.
 ممنوع رد فلات من كلمة واحدة زي «اسكت أحسن» أو «روح نام» لوحدها: لازم شتيمتين على الأقل وضربة محددة من كلامه هو.
@@ -8552,6 +8553,7 @@ COMEBACK_BAD = ("امك", "أمك", "ابوك", "أبوك", "اختك", "أخت�
 EXPLICIT_WORDS = ("نيك", "بينيك", "منيك", "نياك", "شرموط", "شراميط", "عرص", "خول", "متناك",
                   "طيز", "قحب", "عاهر", "قواد", "زب")
 EXPLICIT_RE = _re.compile(r"(?:^|[\s،,.!؟?])(كس|زب|طيز|عرص|خول|نيك)(?:$|[\s،,.!؟?])")
+CREATOR_BAN = ("خلقني", "اللي خلقني", "خلقنى", "خالقني", "ربنا خلقني")
 MORAL_WORDS = ("عيب", "خلينا في الاصول", "خلينا في الأصول", "الاصول", "الأصول", "الكلام ده مش حلو",
                "اتكلم عدل", "اتكلم صح", "بلاش الكلام ده", "مش من اخلاقك", "مش من أخلاقك", "خليك محترم")
 SOFT_WORDS = ("يا حبيبي", "يا صاحبي", "يا عمنا", "آسف", "اسف", "حقك عليا", "مقصدي", "سامحني",
@@ -8583,6 +8585,8 @@ def comeback_clean(out):
     if any(w in raw for w in SOFT_WORDS):
         return False
     if any(w in raw for w in MORAL_WORDS):
+        return False
+    if any(w in raw for w in CREATOR_BAN):
         return False
     return True
 
@@ -8622,6 +8626,33 @@ def pick_reaction(text):
         for k in keys:
             if k in t:
                 return emoji
+    return ""
+
+
+INS_REACT = {"ذكاء": "😝", "جسم": "😝", "مكانه": "😝", "تهديد": "🤬", "اسره": "👿", "دين": "👿",
+             "سخريه": "😝", "تقليل": "😝", "حيوان": "😝", "شكل": "😝"}
+INS_REACT_LAST = {}
+
+
+def react_insult(tg, chat_id, msg):
+    """إيموجي على الرسالة اللي شتمته، مع الرد مش بدله."""
+    try:
+        mid = (msg or {}).get("message_id")
+        if not mid:
+            return ""
+        now = time.time()
+        if now - (INS_REACT_LAST.get(int(chat_id)) or 0) < 20:
+            return ""
+        cat, _ = classify_insult((msg or {}).get("text") or "")
+        emoji = INS_REACT.get(cat, "😝")
+        r = tg.call("setMessageReaction", {"chat_id": chat_id, "message_id": mid,
+                                           "reaction": [{"type": "emoji", "emoji": emoji}]})
+        if r.get("ok"):
+            INS_REACT_LAST[int(chat_id)] = now
+            print("INS-REACT chat=%s emoji=%s" % (chat_id, emoji), flush=True)
+            return emoji
+    except Exception as e:
+        print("INS-REACT-ERR %s" % str(e)[:60], flush=True)
     return ""
 
 
@@ -8800,6 +8831,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         if is_insult(text) or is_mock(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
+                react_insult(tg, chat_id, msg)
                 out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id, uid_i)
                 if out:
                     tg.send(chat_id, turn_answer(chat_id, out))
