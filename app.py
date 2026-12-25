@@ -3450,7 +3450,7 @@ def note_send_failure(chat_id, data):
             return
         if ("not enough rights" in low or "chat_write_forbidden" in low or "have no rights" in low
                 or "bot was kicked" in low or "chat not found" in low or "bot is not a member" in low):
-            tg_mute(chat_id, 6 * 3600, "forbidden")
+            tg_mute(chat_id, 300, "forbidden")
             print("TG-SENDFAIL chat=%s forbidden desc=%s" % (chat_id, desc[:80]), flush=True)
             return
         if "blocked by the user" in low or "user is deactivated" in low:
@@ -3468,6 +3468,8 @@ class Telegram:
     def call(self, method, params=None, timeout=70, files=None):
         params = params or {}
         chat_for_guard = params.get("chat_id")
+        if method == "sendChatAction" and chat_for_guard is not None and tg_muted(chat_for_guard):
+            return {"ok": False, "description": "muted locally", "muted": True}
         if chat_for_guard is not None and tg_muted(chat_for_guard):
             print("TG-MUTED skip method=%s chat=%s" % (method, chat_for_guard), flush=True)
             return {"ok": False, "description": "muted locally", "muted": True}
@@ -3620,7 +3622,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "quality-6"
+BUILD = "unmute-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -9358,6 +9360,12 @@ def main():
                     traceback.print_exc()
                 continue
             msg = u.get("message") or u.get("edited_message") or {}
+            try:
+                _cid = (msg.get("chat") or {}).get("id")
+                if _cid is not None and TG_MUTED.pop(int(_cid), None):
+                    print("TG-UNMUTE chat=%s on inbound" % _cid, flush=True)
+            except Exception:
+                pass
             text = (msg.get("text") or "").strip()
             chat_id = (msg.get("chat") or {}).get("id")
             if not chat_id:
