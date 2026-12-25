@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-9"
+BUILD = "specific-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8430,6 +8430,33 @@ def is_mock(text):
     return False
 
 
+def usay_key(chat_id, uid):
+    return "usay:%s:%s" % (chat_id, uid)
+
+
+def usay_add(assistant, chat_id, uid, text):
+    """آخر كلام الشخص نفسه — عشان الضربة تبقى على حاجة قالها هو."""
+    try:
+        if not uid or not (text or "").strip():
+            return
+        k = usay_key(chat_id, uid)
+        try:
+            cur = json.loads(assistant.db.get_setting(k) or "[]")
+        except Exception:
+            cur = []
+        cur.append((text or "").strip()[:160])
+        assistant.db.set_setting(k, json.dumps(cur[-8:], ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def usay_get(assistant, chat_id, uid):
+    try:
+        return json.loads(assistant.db.get_setting(usay_key(chat_id, uid)) or "[]")
+    except Exception:
+        return []
+
+
 def ins_day_key(chat_id, uid):
     return "ins:%s:%s:%s" % (chat_id, uid, datetime.datetime.now().strftime("%Y-%m-%d"))
 
@@ -8505,6 +8532,16 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
             today_lines = ins_lines_get(assistant, chat_id, uid)
     except Exception:
         pass
+    try:
+        theirs = usay_get(assistant, chat_id, uid)
+    except Exception:
+        theirs = []
+    if theirs:
+        sys_p = sys_p + ("\nحاجات هو قالها قبل كده — استخدم واحدة منها بالظبط أو لُفّها عليه: "
+                         + " / ".join(t[:70] for t in theirs[-5:]))
+    if name:
+        sys_p = sys_p + "\nاسمه: " + str(name)[:40] + " (تقدر تناديه باسمه، بس مش في كل رد)."
+    sys_p = sys_p + "\nضربة واحدة دقيقة على حاجة هو قالها أهم من تلات شتايم عامة. اقتبس كلامه أو اقلبه عليه."
     sys_p = sys_p + "\n" + LEVEL_HINT.get(level, LEVEL_HINT[3])
     if today_lines:
         sys_p = sys_p + "\nممنوع تكرر أي رد من دول (اتقالوا له النهاردة): " + " / ".join(t[:60] for t in today_lines[-6:])
@@ -8893,6 +8930,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                      or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
                      or is_mock(text))
         assistant._addressed = bool(addressed) or int(chat_id) > 0
+        uid_i = (msg.get("from") or {}).get("id") or 0
+        usay_add(assistant, chat_id, uid_i, text)
         try:
             maybe_react(tg, chat_id, msg, text, addressed)
         except Exception:
