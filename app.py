@@ -3474,6 +3474,8 @@ class Telegram:
         try:
             _, body, _ = net.post("api.telegram.org", "/bot" + self.token + "/" + method, body_bytes, {"Content-Type": ctype}, timeout=timeout)
             data = json.loads(body.decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok") and method in ("sendMessage", "sendPhoto", "sendVoice", "sendDocument"):
+                self.sent_n = getattr(self, "sent_n", 0) + 1
             if isinstance(data, dict) and data.get("ok") is False:
                 note_send_failure(chat_for_guard, data)
             return data
@@ -3613,7 +3615,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "react-3"
+BUILD = "nosilent-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7497,6 +7499,27 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/guardprobe"):
+                import urllib.parse as _upg
+
+                qs = _upg.parse_qs(_upg.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cases = [c for c in (qs.get("q", [""])[0] or "").split("|") if c]
+                        out = {"ok": True, "cases": [{"text": c, "addressed": bool(called_by_name(c)),
+                                                      "line": never_silent_line(c)} for c in cases]}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/reactprobe"):
                 import urllib.parse as _upi
 
@@ -8078,6 +8101,38 @@ INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبال
                "بهيم", "حيوان", "قليل الادب", "قليل الأدب", "مش متربي", "دمك تقيل", "بطيء", "فاشل", "بليد",
                "معتوه", "عقلك على قدك", "بلاش تتكلم", "بتفهم بالراحة")
 
+COMEBACK_ANGLES = (
+    "اقلبه على قدّه بكلمة من كلامه هو",
+    "قارنه بحاجة تافهة من الحياة اليومية",
+    "رد بثقة زيادة كأنك مش سامع الشتيمة أصلاً",
+    "استغرب من جرأته بشكل مضحك",
+    "اسأله سؤال بيربكه ويخليه هو اللي يشرح",
+    "قول إن اللي قاله ده إنجاز يستاهل تصفيق",
+    "اشكره بسخرية على التحليل العميق ده",
+    "قول إن الجروب كله استفاد من الحكمة دي",
+    "علق على التوقيت اللي اختاره للكلام",
+    "خليه هو اللي يضحك الجروب بكلامه هو",
+)
+RECENT_COMEBACKS = {}
+
+
+def too_close(a, b_list):
+    """نفس الفكرة؟ قارن الكلمات المهمة."""
+    def toks(x):
+        return set(w for w in _norm_name(x or "").split() if len(w) > 2)
+    ta = toks(a)
+    if not ta:
+        return False
+    for b in b_list:
+        tb = toks(b)
+        if not tb:
+            continue
+        inter = len(ta & tb)
+        if inter / float(min(len(ta), len(tb))) > 0.5:
+            return True
+    return False
+
+
 COMEBACK_SYS = """انت حموكشة، أهلاوي مصري «صايع»: ابن البلد الشاطر، لسانك سريع، واثق، دمك خفيف، ومبتتلخبطش أبداً. حد شتمك في الجروب.
 ردّة واحدة: سطر واحد أو سطرين بالكتير، قصيرة وسريعة، بأسلوب الجروب ولغته، وبتحسم الموضوع بجملة واثقة.
 
@@ -8098,6 +8153,22 @@ def is_insult(text):
     return any(k in t for k in INSULT_HARD) or any(k in t for k in INSULT_MILD)
 
 
+MOCK_WORDS = ("كلامك فاضي", "كلام فاضي", "ردك وحش", "بترد غلط", "مش فاهم حاجة", "مش محتاجينك",
+              "سيبك منه", "اسكت", "بلا بوت", "بوت فاشل", "هبل", "خره", "أي كلام", "اي كلام",
+              "مش عارف تجاوب", "مبتفهمش", "مش بتفهم", "انت غلط", "انته غلط")
+MOCK_SUBJECT = ("انت", "انته", "انتا", "حضرتك", "كلامك", "ردك", "بترد", "البوت", "بوت", "حموكشة")
+
+
+def is_mock(text):
+    """بيقلل من البوت أو بيتريق عليه من غير ما يذكر اسمه؟ ده كلام موجّه له برضه."""
+    t = _norm_name(text or "")
+    if not t:
+        return False
+    if any(k in t for k in MOCK_WORDS) and any(k in t for k in MOCK_SUBJECT):
+        return True
+    return False
+
+
 def comeback(assistant, text, name="", chat_id=0):
     """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
     ask = "الشخص (%s) قال: %s\nرد عليه ردّة قصيرة تضحّك الجروب عليه." % (name or "حد", (text or "")[:300])
@@ -8110,6 +8181,12 @@ def comeback(assistant, text, name="", chat_id=0):
                 sys_p = sys_p + "\nأسلوب الجروب ده: " + tone[:300]
         except Exception:
             pass
+    ang = COMEBACK_ANGLES[abs(hash((text or "") + str(time.time()))) % len(COMEBACK_ANGLES)]
+    ln = "ردّك سطر واحد قصير" if int(time.time()) % 3 else "ردّك سطرين بس، بضحكة في الآخر"
+    sys_p = sys_p + "\nالزاوية المطلوبة دلوقتي: " + ang + ". " + ln + "."
+    prev = RECENT_COMEBACKS.get(int(chat_id or 0)) or []
+    if prev:
+        sys_p = sys_p + "\nممنوع تقرب من أي فكرة من دي، هات زاوية ونكتة مختلفة تماماً: " + " / ".join(p[:60] for p in prev[-3:])
     t0 = time.time()
     out = ""
     try:
@@ -8137,10 +8214,42 @@ def comeback(assistant, text, name="", chat_id=0):
         except Exception:
             out = COMEBACK_SAFE
         print("COMEBACK-MS2 ms=%d" % int((time.time() - t0) * 1000), flush=True)
+    if out and prev and too_close(out, prev):
+        print("COMEBACK-SIM-RETRY", flush=True)
+        try:
+            out3 = assistant.model._reply_fast(
+                sys_p + "\nالرد ده قريب من رد قديم: " + prev[-1][:80] + " — هات زاوية تانية خالص.",
+                [{"role": "user", "content": ask}])
+            if out3 and comeback_clean(out3):
+                out = out3.strip()
+        except Exception:
+            pass
     if not out or out in ("...", "…"):
         return ""
+    try:
+        RECENT_COMEBACKS.setdefault(int(chat_id or 0), []).append(out[:120])
+        RECENT_COMEBACKS[int(chat_id or 0)] = RECENT_COMEBACKS[int(chat_id or 0)][-6:]
+    except Exception:
+        pass
     print("COMEBACK chat=%s out=%d" % (getattr(assistant, "scope_mem", 0) or 0, len(out)), flush=True)
     return out
+
+
+SAFE_LINES = (
+    "أنا هنا يا سيدي، اسأل تاني وأنا هرد عليك 🦅",
+    "وصلني كلامك، بس محتاج تعيدهولي بشكل تاني عشان أرد صح ❤️",
+    "مش هسيبك من غير رد، جرب تسألني بصيغة تانية وأنا معاك 🔴",
+    "قافل معايا النت شوية، بس أنا موجود — ابعت تاني وهتلاقي الرد 🏆",
+)
+
+
+def never_silent_line(text=""):
+    """لو أي حاجة وقعت، مفيش رسالة بتخرج فاضية ولا نقط."""
+    try:
+        pick = abs(hash((text or "")[:60])) % len(SAFE_LINES)
+        return SAFE_LINES[pick]
+    except Exception:
+        return SAFE_LINES[0]
 
 
 COMEBACK_BAD = ("امك", "أمك", "ابوك", "أبوك", "اختك", "أختك", "اصلك", "أصلك", "اهلك", "أهلك",
@@ -8350,12 +8459,15 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     threading.Thread(target=lambda: learn_group_style(assistant, chat_id), daemon=True).start()
             except Exception:
                 pass
-        addressed = called_by_name(text) or is_reply_to_bot(msg, assistant) or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
+        addressed = (called_by_name(text) or is_reply_to_bot(msg, assistant)
+                     or ("@" + (getattr(assistant, "bot_username", "") or "Hamouksha_ai_bot").lower() in (text or "").lower())
+                     or is_mock(text))
+        assistant._addressed = bool(addressed) or int(chat_id) > 0
         try:
             maybe_react(tg, chat_id, msg, text, addressed)
         except Exception:
             pass
-        if is_insult(text):
+        if is_insult(text) or is_mock(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
                 out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id)
@@ -8603,7 +8715,13 @@ def main():
             assistant.scope_mem = mem
             assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
             try:
+                before = getattr(tg, "sent_n", 0)
+                assistant._addressed = False
                 handle_message(tg, assistant, chat_id, text, msg)
+                if getattr(assistant, "_addressed", False) and getattr(tg, "sent_n", 0) == before:
+                    line = never_silent_line(text)
+                    print("NEVER-SILENT chat=%s" % chat_id, flush=True)
+                    tg.send(chat_id, turn_answer(chat_id, line))
             except Exception:
                 traceback.print_exc()
                 tg.send(chat_id, "حصل خطأ عندي. جرّب تاني.")
