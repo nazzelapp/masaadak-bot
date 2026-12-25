@@ -2269,7 +2269,7 @@ def friendly_for(status):
     if status in (429, 503):
         return "الخدمة مزحومة شوية دلوقتي 🙏 بحاول تاني، ولو فضلت مزحومة استنى دقيقة وجرّب."
     if status in FATAL_STATUS:
-        return "المفتاح مش مقبول. راجع MODEL_API_KEY."
+        return "في حاجة عندي مش مظبوطة دلوقتي، بس أنا معاك 🦅 جرّب تسألني تاني بعد شوية."
     return "حصلت مشكلة مؤقتة في الخدمة، جرّب تاني بعد شوية."
 
 
@@ -3639,7 +3639,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "silence-2"
+BUILD = "keys-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3989,6 +3989,13 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                 except Exception:
                     traceback.print_exc()
             msg = msg or getattr(e, "friendly", None) or assistant.explain_error(str(e))
+            try:
+                retry = assistant.model.reply(system, messages, hint=hint)
+                if retry:
+                    live.finish(turn_answer(chat_id, retry), answer_keyboard())
+                    return retry
+            except Exception:
+                pass
             live.finish(turn_answer(chat_id, msg), answer_keyboard())
             return msg
         except Exception as e:
@@ -7189,7 +7196,7 @@ class Assistant:
         if "429" in low or "quota" in low or "rate" in low:
             return "الموديل المجاني واصل حدّه دلوقتي (حصة اليوم أو السرعة). استنى دقيقة وجرب تاني، أو غيّر MODEL_NAME في .env."
         if "401" in low or "403" in low or "api key" in low or "invalid" in low:
-            return "المفتاح مش مقبول. راجع MODEL_API_KEY في ملف .env."
+            return "في حاجة عندي مش مظبوطة دلوقتي، بس أنا معاك 🦅 جرّب تسألني تاني بعد شوية."
         if "شبكة" in err or "network" in low or "timed out" in low or "resolve" in low:
             return "النت فصل أو السيرفر مش رادّ. اتأكد من الاتصال وجرب تاني."
         return "حصل خطأ في الموديل:\n" + err[:500]
