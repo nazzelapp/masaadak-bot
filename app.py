@@ -3700,7 +3700,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "buttons-1"
+BUILD = "buttons-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3780,16 +3780,19 @@ def is_serious(text):
     return any(w in t for w in SERIOUS_WORDS)
 
 
-SCRUB_RE = _re.compile(r"(MODEL_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|TELEGRAM_BOT_TOKEN|"
-                      r"chats/|/api/|\.env|Traceback \(most recent call last\)|app\.py)", _re.I)
+def _scrub_re():
+    import re as _rr
+    return _rr.compile(r"(MODEL_API_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|TELEGRAM_BOT_TOKEN|"
+                       r"chats/|/api/|\.env|Traceback \(most recent call last\)|app\.py)", _rr.I)
 
 
 def scrub(text):
     """مفيش مسار داخلي ولا اسم مفتاح ولا أثر خطأ يطلع لحد."""
     t = text or ""
-    if SCRUB_RE.search(t):
-        print("SCRUB hit=%s" % SCRUB_RE.search(t).group(0)[:30], flush=True)
-        t = SCRUB_RE.sub("", t).strip()
+    rx = _scrub_re()
+    if rx.search(t):
+        print("SCRUB hit=%s" % rx.search(t).group(0)[:30], flush=True)
+        t = rx.sub("", t).strip()
         if not t:
             t = "حصلت حاجة عندي، جرّب تاني 🫡"
     return t
