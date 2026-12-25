@@ -3473,22 +3473,30 @@ TG_MUTED = {}  # chat_id -> (until_ts, reason)
 
 
 # ---------------------------------------------------------------- حارس الرسايل الطالعة
+OUT_EXEMPT = {}    # chat -> عدد الردود المسموحة (رد على رسالة جديدة)
 OUT_LAST = {}      # chat -> (نص مطبّع، وقت)
 OUT_TIMES = {}     # chat -> [أوقات]
 
 
 def out_guard_ok(chat_id, text):
-    """مفيش نفس السطر مرتين ورا بعض، ومفيش أكتر من 3 رسايل في الدقيقة لنفس الشات."""
+    """السطر المتكرر ممنوع، وسقف الدقيقة 12 — والرد على رسالة جديدة مستثنى من السقف."""
     try:
         cid = int(chat_id)
         now = time.time()
         norm = norm_ins(text)[:200]
         last = OUT_LAST.get(cid)
-        if last and last[0] == norm and (now - last[1]) < 900:
-            print("OUT-DUP chat=%s text=%s" % (cid, norm[:40]), flush=True)
-            return False
+        exempt = OUT_EXEMPT.get(cid, 0)
+        if last and last[0] == norm:
+            gap = now - last[1]
+            if exempt and gap > 5:
+                pass
+            elif gap < 900:
+                print("OUT-DUP chat=%s gap=%ds text=%s" % (cid, int(gap), norm[:40]), flush=True)
+                return False
         times = [t for t in OUT_TIMES.get(cid, []) if now - t < 60]
-        if len(times) >= 3:
+        if exempt:
+            OUT_EXEMPT[cid] = exempt - 1
+        elif len(times) >= 12:
             print("OUT-RATE chat=%s in_minute=%d" % (cid, len(times)), flush=True)
             return False
         times.append(now)
@@ -3730,7 +3738,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "guard-1"
+BUILD = "guard-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -9592,6 +9600,12 @@ def main():
                     traceback.print_exc()
                 continue
             msg = u.get("message") or u.get("edited_message") or {}
+            try:
+                _cc = (msg.get("chat") or {}).get("id")
+                if _cc is not None:
+                    OUT_EXEMPT[int(_cc)] = OUT_EXEMPT.get(int(_cc), 0) + 2
+            except Exception:
+                pass
             try:
                 _cid = (msg.get("chat") or {}).get("id")
                 if _cid is not None and TG_MUTED.pop(int(_cid), None):
