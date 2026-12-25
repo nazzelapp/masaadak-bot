@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-3"
+BUILD = "lexicon-4"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8291,6 +8291,7 @@ COMEBACK_SYS = """انت حموكشة، أهلاوي مصري «صايع»: اب
 ممنوع تماماً تعظ أو تلوم على الأخلاق أو تقول (عيب، خلينا في الأصول، الكلام ده مش حلو، اتكلم عدل) — انت مش شيخ ولا ولي أمر، انت بترد.
 قواعد صارمة في أي رد على شتيمة: ممنوع أي كلمة حنية (يا حبيبي، يا صاحبي، يا عمنا، يا غالي)، وممنوع أي اعتذار أو «حقك عليا» أو «مقصدي» — انت مش غلطان، انت بترد.
 ممنوع رد فلات من كلمة واحدة زي «اسكت أحسن» أو «روح نام» لوحدها: لازم شتيمتين على الأقل وضربة محددة من كلامه هو.
+حط إيموجي واحد في آخر الرد (من غير مبالغة).
 الرد فيه اتنين طعنات مش واحدة: شتيمتين متشعبكين في نفس الجملة (مثلاً وصف + نعت)، لسه سطر أو سطرين.
 الشتيمة والرد بأسلوب الشباب (يسطا، يا معلم، يا نجم، يا وحش، فكك) — مش كلام عواجيز ولا خناقة شوارع قديمة.
 خليك قليل الأدب بشكل مسيطر، جُمل قصيرة تلسع زي القلم، ثقة كاملة، من غير تهريج زيادة.
@@ -8395,8 +8396,8 @@ def ins_lines_add(assistant, chat_id, uid, line):
 
 
 LEVEL_HINT = {
-    1: "المستوى الأول: رد تقيل وواثق، شتيمتين.",
-    2: "المستوى التاني: أقسى وأوقح من اللي قبله، وقلة أدب واضحة، شتيمتين.",
+    1: "المستوى الأول: رد سليط ووحش من أول مرة — إهانة صريحة وشتيمتين وضربة محددة من كلامه، مع إيموجي واحد.",
+    2: "المستوى التاني: أقسى من اللي قبله — وقاحة زيادة وشتيمتين وضربة تانية من كلامه، مع إيموجي.",
     3: "المستوى التالت (الأقصى المسموح): أقصى قسوة ووقاحة داخل الحدود، إهانة صريحة وشتيمتين، واقفل الموضوع.",
 }
 
@@ -8454,7 +8455,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
             out = assistant.model.reply(sys_p, [{"role": "user", "content": ask}])
         except Exception as e:
             print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
-            return canned_comeback(text)
+            return canned_comeback(text, chat_id)
     print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
     out = strip_junk((out or "").strip())
     if out and not comeback_clean(out):
@@ -8512,9 +8513,16 @@ SAFE_LINES = (
 )
 
 
-def canned_comeback(text=""):
+CANNED_IDX = {}
+
+
+def canned_comeback(text="", chat_id=0):
     try:
-        return CANNED_COMEBACKS[abs(hash((text or "")[:60])) % len(CANNED_COMEBACKS)]
+        k = int(chat_id or 0)
+        i = CANNED_IDX.get(k, abs(hash((text or "")[:40])) % len(CANNED_COMEBACKS))
+        line = CANNED_COMEBACKS[i % len(CANNED_COMEBACKS)]
+        CANNED_IDX[k] = (i + 1) % len(CANNED_COMEBACKS)
+        return line
     except Exception:
         return CANNED_COMEBACKS[0]
 
@@ -8778,7 +8786,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             pass
         if insults_owner(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
-            if insult_once(chat_id, uid_i):
+            if True:
                 out = owner_defense(assistant, text, (msg.get("from") or {}).get("first_name") or "")
                 tg.send(chat_id, turn_answer(chat_id, out or never_silent_line(text)))
             return
@@ -8792,7 +8800,7 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                     tg.send(chat_id, turn_answer(chat_id, "كلامك ده محتاج ترجمة، وأنا مش مترجم 🫡"))
             else:
                 print("INSULT-DRY chat=%s uid=%s" % (chat_id, uid_i), flush=True)
-                tg.send(chat_id, turn_answer(chat_id, canned_comeback(text)))
+                tg.send(chat_id, turn_answer(chat_id, canned_comeback(text, chat_id)))
             return
         if is_reminder_request(text) and (int(chat_id) > 0 or addressed):
             mins = parse_repeat(text)
