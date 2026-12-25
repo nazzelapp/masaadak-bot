@@ -3884,6 +3884,17 @@ class Telegram:
         )
 
 
+def _ctype_for(name):
+    """نوع الملف من امتداده — عشان تليجرام يقبل الفيديو/الصوت مش كملف مجهول."""
+    ext = (os.path.splitext(name or "")[1] or "").lower()
+    return {
+        ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+        ".mkv": "video/x-matroska", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg",
+        ".opus": "audio/ogg", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".pdf": "application/pdf",
+    }.get(ext, "application/octet-stream")
+
+
 def _multipart(params, files):
     boundary = "----instinct" + uuid.uuid4().hex
     out = []
@@ -3891,12 +3902,19 @@ def _multipart(params, files):
         out.append(("--" + boundary + "\r\n").encode())
         out.append(('Content-Disposition: form-data; name="%s"\r\n\r\n' % k).encode())
         out.append(str(v).encode("utf-8") + b"\r\n")
-    for k, (fname, content) in files.items():
+    for k, item in files.items():
+        if len(item) >= 3:
+            fname, content, ctype = item[0], item[1], item[2]
+        else:
+            fname, content = item[0], item[1]
+            ctype = _ctype_for(fname)
+        if isinstance(content, str):
+            content = content.encode("utf-8")
         out.append(("--" + boundary + "\r\n").encode())
         out.append(
             ('Content-Disposition: form-data; name="%s"; filename="%s"\r\n' % (k, fname)).encode("utf-8")
         )
-        out.append(b"Content-Type: application/octet-stream\r\n\r\n")
+        out.append(("Content-Type: %s\r\n\r\n" % ctype).encode())
         out.append(content + b"\r\n")
     out.append(("--" + boundary + "--\r\n").encode())
     return b"".join(out), "multipart/form-data; boundary=" + boundary
@@ -3925,7 +3943,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "gmem-2"
+BUILD = "dlfix-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -6428,7 +6446,13 @@ def _multipart(fields, files):
     for k, v in (fields or {}).items():
         out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode("utf-8")
     for k, item in (files or {}).items():
-        fname, data, ctype = item
+        if len(item) >= 3:
+            fname, data, ctype = item[0], item[1], item[2]
+        else:
+            fname, data = item[0], item[1]
+            ctype = _ctype_for(fname)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
         out += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
                 % (boundary, k, fname, ctype)).encode("utf-8")
         out += data + b"\r\n"
@@ -7570,14 +7594,34 @@ def run_download(tg, assistant, chat_id, mid, mode):
             keyboard=[[{"text": "🔁 جرّب تاني", "callback_data": "dl|%s" % mode}]],
         )
         return
-    if res["path"].lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
-        sent = tg.send_video(chat_id, res["path"], caption=res["name"])
-    else:
-        sent = tg.send_file(chat_id, res["path"], res["name"])
+    try:
+        size_bytes = os.path.getsize(res["path"])
+    except Exception:
+        size_bytes = 0
+    if size_bytes > 49 * 1024 * 1024:
+        tg.edit(chat_id, mid, "نزّلته (%s) بس أكبر من ٥٠ ميجا، وتليجرام مش بيقبل من البوت ملفات بالحجم ده. "
+                              "لو عايز الصوت بس ابعت اللينك تاني واختار MP3." % res.get("size"))
+        print("DL-TOO-BIG chat=%s size=%s" % (chat_id, res.get("size")), flush=True)
+        return
+    try:
+        if res["path"].lower().endswith((".mp4", ".mkv", ".webm", ".mov")):
+            sent = tg.send_video(chat_id, res["path"], caption=res["name"])
+        else:
+            sent = tg.send_file(chat_id, res["path"], res["name"])
+    except Exception as e:
+        print("DL-SENDFAIL chat=%s %s" % (chat_id, str(e)[:160]), flush=True)
+        tg.edit(chat_id, mid, "نزّلته (%s) بس مش عارف أبعته على تليجرام. جرّب تاني، ولو فضل كده ابعت لينك أقصر."
+                % res.get("size"))
+        return
     if sent.get("ok"):
         tg.edit(chat_id, mid, "تم ✅ %s (%s)" % (res["name"], res["size"]))
     else:
-        tg.edit(chat_id, mid, "نزّلته بس مش عارف أبعته: %s" % str(sent.get("description", ""))[:120])
+        desc = str(sent.get("description", ""))
+        if "too large" in desc.lower() or "413" in desc:
+            tg.edit(chat_id, mid, "نزّلته (%s) بس تليجرام رفض الحجم ده. لو عايز الصوت بس قولي." % res.get("size"))
+        else:
+            tg.edit(chat_id, mid, "نزّلته بس مش عارف أبعته: %s" % desc[:120])
+        print("DL-SEND-NOTOK chat=%s desc=%s" % (chat_id, desc[:120]), flush=True)
 
 
 # ---------------------------------------------------------------- المساعد
@@ -8786,7 +8830,11 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         )
                         if res.get("ok"):
                             target = getattr(assistant, "owner_id", None) or int(qs.get("chat", ["0"])[0])
-                            sent = tg_holder["tg"].send_file(target, res["path"], res["name"])
+                            if qs.get("video", [""])[0] == "1" and res["path"].lower().endswith(
+                                    (".mp4", ".mkv", ".webm", ".mov")):
+                                sent = tg_holder["tg"].send_video(target, res["path"], caption=res["name"])
+                            else:
+                                sent = tg_holder["tg"].send_file(target, res["path"], res["name"])
                             try:
                                 assistant.db.add_note(dl_mem, "اتنزّل %s (%s) واتبعت في الشات." % (res.get("name"), res.get("size")))
                             except Exception:
