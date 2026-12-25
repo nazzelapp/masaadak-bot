@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-7"
+BUILD = "lexicon-8"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -3954,6 +3954,15 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
             live.reset()
     if not answer:
         answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
+    try:
+        if not is_insult(text) and not is_mock(text):
+            if any(w in (answer or "") for w in SOFT_WORDS + MORAL_WORDS):
+                log_lex_miss(assistant, chat_id, text, "reply-sounds-like-apology")
+            nt = norm_ins(text)
+            if any(w in nt for w in WATCH_STEMS) and not classify_insult(text)[0]:
+                log_lex_miss(assistant, chat_id, text, "unmatched-swear-token")
+    except Exception:
+        pass
     assistant.db.add_message(mem, "assistant", answer)
     live.finish(turn_answer(chat_id, answer), answer_keyboard())
     print("STREAMED chat=%s len=%d edits=%d" % (chat_id, len(answer), live.edits), flush=True)
@@ -7450,6 +7459,27 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/missprobe"):
+                import urllib.parse as _upm
+
+                qs = _upm.parse_qs(_upm.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        day = datetime.datetime.now().strftime("%Y-%m-%d")
+                        raw_l = assistant.db.get_setting("lexmiss:%s" % day) or "[]"
+                        out = {"ok": True, "day": day, "misses": json.loads(raw_l)}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/lexprobe"):
                 import urllib.parse as _upl
 
@@ -8193,6 +8223,24 @@ LATIN_MAP = {"kalb": "كلب", "kelb": "كلب", "4lb": "كلب", "klb": "كلب
              "sharmoot": "شرموط", "sharmota": "شرموط", "3ars": "عرص", "khawal": "خول", "zift": "زفت",
              "wesk": "وسخ", "wes5": "وسخ", "marra": "مره", "beta": "بت"}
 LEX_CACHE = {}
+WATCH_STEMS = ("كس", "شرموط", "عرص", "خول", "نيك", "زب", "طيز", "خرا", "زفت", "احا", "خخ", "كلب", "حمار")
+
+
+def log_lex_miss(assistant, chat_id, text, why):
+    """بيسجل أي كلمة عدت من غير ما المعجم يلقطها، عشان المعجم يكبر من الجروب الحقيقي."""
+    try:
+        day = datetime.datetime.now().strftime("%Y-%m-%d")
+        k = "lexmiss:%s" % day
+        try:
+            cur = json.loads(assistant.db.get_setting(k) or "[]")
+        except Exception:
+            cur = []
+        cur.append({"t": (text or "")[:160], "c": str(chat_id), "why": why,
+                    "at": datetime.datetime.now().strftime("%H:%M")})
+        assistant.db.set_setting(k, json.dumps(cur[-60:], ensure_ascii=False))
+        print("LEX-MISS chat=%s why=%s" % (chat_id, why), flush=True)
+    except Exception:
+        pass
 
 
 def skeleton(w):
@@ -8226,6 +8274,9 @@ def classify_insult(text):
             if len(r) <= 3:
                 if r in toks or (" " + r + " ") in (" " + t + " "):
                     return (cat, root)
+                for w in toks:
+                    if len(w) >= 3 and skeleton(w) == r:
+                        return (cat, root)
             elif r in t:
                 return (cat, root)
             else:
