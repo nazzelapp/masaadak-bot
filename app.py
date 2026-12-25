@@ -3639,7 +3639,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "silence-1"
+BUILD = "silence-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7847,6 +7847,32 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         out = {"ok": True, "ms": int((time.time() - t0) * 1000), "picked": len(picked),
                                "out": text, "pages": [p.get("page") for p in picked]}
                         print("SOLVEPROBE q=%s out=%s" % (q[:60], text[:80]), flush=True)
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/sendprobe"):
+                import urllib.parse as _ups
+
+                qs = _ups.parse_qs(_ups.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        c = int(qs.get("c", ["0"])[0] or 0)
+                        t = qs.get("t", [""])[0] or "معاك يا صاحبي 🦅"
+                        r = assistant.tg.call("sendMessage", {"chat_id": c, "text": t,
+                                                             "disable_web_page_preview": True})
+                        out = {"ok": bool((r or {}).get("ok")),
+                               "message_id": ((r or {}).get("result") or {}).get("message_id"),
+                               "error": None if (r or {}).get("ok") else str((r or {}).get("description"))[:200],
+                               "muted": tg_muted(c)}
                 except Exception as e:
                     out = {"ok": False, "error": str(e)[:200]}
                 raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
