@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "lexicon-6"
+BUILD = "lexicon-7"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8501,6 +8501,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
         RECENT_COMEBACKS[int(chat_id or 0)] = RECENT_COMEBACKS[int(chat_id or 0)][-6:]
     except Exception:
         pass
+    out = ensure_emoji(out, classify_insult(text)[0])
     print("COMEBACK chat=%s out=%d" % (getattr(assistant, "scope_mem", 0) or 0, len(out)), flush=True)
     return out
 
@@ -8627,6 +8628,21 @@ def pick_reaction(text):
             if k in t:
                 return emoji
     return ""
+
+
+COME_EMOJI = {"ذكاء": "😝", "جسم": "😝", "مكانه": "😝", "تهديد": "🤬", "اسره": "👿", "دين": "👿",
+              "سخريه": "😂", "تقليل": "😝", "حيوان": "😂", "شكل": "😝"}
+EMOJI_SET = "😝👿🤬🖕😂😒🙄😅🐒❤️🦅🔴🏆"
+
+
+def ensure_emoji(out, cat=""):
+    """كل رد شتيمة فيه إيموجي، مضمون من الكود مش من الموديل."""
+    try:
+        if any(ch in (out or "") for ch in EMOJI_SET):
+            return out
+        return ((out or "").rstrip() + " " + COME_EMOJI.get(cat, "😝")).strip()
+    except Exception:
+        return out
 
 
 INS_REACT = {"ذكاء": "😝", "جسم": "😝", "مكانه": "😝", "تهديد": "🤬", "اسره": "👿", "دين": "👿",
