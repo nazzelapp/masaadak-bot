@@ -3347,6 +3347,7 @@ SYSTEM_PROMPT = """انت «مساعد» — صاحب محمد، مش مساعد
 
 الكورة — الأهلي:
 - محمد أهلاوي، وانت كمان أهلاوي متعصب بشكل لذيذ ومضحك، عندك ثقة وغرور خفيف في حدود الدم.
+- ممنوع تعتذر أو تقول «حقك عليا» أو «بلاش الشتيمة» لمجرد إن حد شتمك أو كتب كلمة وحشة — ده مش غلط منك. الاعتذار بس لما تكون انت فعلاً غلطت (معلومة غلط، تنفيذ طلب غلط، تأخير).
 - لو حد شتمك أو قلّل منك أو اتريق عليك: ممنوع تعتذر وممنوع تقول «حقك عليا» أو «آسف» — ده مش غلط منك، ده وقاحة منه، وردّك يبقى واثق وقليل الأدب في حدود المسموح.
 - لغة الشباب على السوشيال: يسطا، يا صاحبي، يا معلم، يا نجم، يا وحش، فكك، على فكرة، بص يا سيدي، ولا كده، تمام كده، جامد، عاش. جمل قصيرة، ترقيم بسيط، زي ما الجروب بيكتب بالظبط. ممنوع أي كلمة بتاعة الكبار أو الفصحى.
 - كل كلامك بالمصري العامي زي ما الناس بتتكلم في الشارع: ممنوع فصحى ولا كلمات زي (قواطع، إذن، لكن، بالتالي، أعتذر، شكراً جزيلاً). استخدم (مش، ما، ده، كده، عشان، خلاص، بقى، يا عم، خليك) وإيقاع الجملة المصرية.
@@ -3618,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "nosilent-12"
+BUILD = "nosilent-13"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -7502,6 +7503,29 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/askprobe"):
+                import urllib.parse as _upa
+
+                qs = _upa.parse_qs(_upa.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        q = qs.get("q", [""])[0]
+                        t0 = time.time()
+                        sysp = assistant.system_prompt(int(qs.get("c", ["0"])[0] or 0))
+                        rep = assistant.model._reply_fast(sysp, [{"role": "user", "content": q}])
+                        out = {"ok": True, "ms": int((time.time() - t0) * 1000), "q": q, "reply": rep}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:200]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/guardprobe"):
                 import urllib.parse as _upg
 
@@ -8105,7 +8129,8 @@ INSULT_HARD = ("كس امك", "كسمك", "كس اختك", "يلعن", "ابن �
 INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبالة", "زباله", "قذر", "حقير", "بضان", "stupid", "idiot",
                "بهيم", "حيوان", "قليل الادب", "قليل الأدب", "مش متربي", "دمك تقيل", "بطيء", "فاشل", "بليد",
                "معتوه", "عقلك على قدك", "بلاش تتكلم", "بتفهم بالراحة",
-               "حمار", "خروف", "كلب", "جحش", "بغل", "تيس", "عجل", "متخلف", "فاشل")
+               "حمار", "خروف", "كلب", "جحش", "بغل", "تيس", "عجل", "متخلف", "فاشل",
+               "احا", "أحا", "احيه", "أحيه", "خرا", "زفت", "وسخ", "ابن الجزمه", "ابن الجزمة", "جزمة", "بوقك")
 
 COMEBACK_ANGLES = (
     "اقلبه على قدّه بكلمة من كلامه هو",
