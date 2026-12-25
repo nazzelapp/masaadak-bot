@@ -3423,6 +3423,17 @@ def tg_muted(chat_id):
         return False
 
 
+def tg_mute_left(chat_id):
+    try:
+        item = TG_MUTED.get(int(chat_id))
+        if not item:
+            return 0, ""
+        left = int(item[0] - time.time())
+        return (max(0, left), item[1])
+    except Exception:
+        return 0, ""
+
+
 def tg_mute(chat_id, seconds, reason=""):
     try:
         TG_MUTED[int(chat_id)] = (time.time() + max(30, int(seconds)), reason[:80])
@@ -3471,8 +3482,14 @@ class Telegram:
         if method == "sendChatAction" and chat_for_guard is not None and tg_muted(chat_for_guard):
             return {"ok": False, "description": "muted locally", "muted": True}
         if chat_for_guard is not None and tg_muted(chat_for_guard):
-            print("TG-MUTED skip method=%s chat=%s" % (method, chat_for_guard), flush=True)
-            return {"ok": False, "description": "muted locally", "muted": True}
+            left, why = tg_mute_left(chat_for_guard)
+            if method in ("sendMessage",) and why == "retry_after" and left <= 8:
+                time.sleep(min(left, 8))
+                TG_MUTED.pop(int(chat_for_guard), None)
+                print("TG-WAIT-DONE chat=%s left=%ds" % (chat_for_guard, left), flush=True)
+            else:
+                print("TG-MUTED skip method=%s chat=%s why=%s left=%ds" % (method, chat_for_guard, why, left), flush=True)
+                return {"ok": False, "description": "muted locally", "muted": True}
         if files:
             body_bytes, ctype = _multipart(params, files)
         else:
@@ -3622,7 +3639,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "speed-3"
+BUILD = "silence-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8096,10 +8113,17 @@ def start_health_server(db, me, assistant_handle, assistant=None):
 
 
 # ---------------------------------------------------------------- مؤشر الكتابة
-def keep_typing(tg, chat_id, stop_event, every=4):
-    """بيبعت "بيكتب..." كل شوية لحد ما الشغل يخلص، عشان يبان إن فيه رد جاي."""
+def keep_typing(tg, chat_id, stop_event, every=4, max_seconds=120):
+    """بيبعت "بيكتب..." كل شوية لحد ما الشغل يخلص — وبيموت لوحده بعد دقيقتين."""
     first = True
+    started = time.time()
     while not stop_event.is_set():
+        if time.time() - started > max_seconds:
+            print("TYPING-DONE chat=%s (cap)" % chat_id, flush=True)
+            return
+        if tg_muted(chat_id):
+            stop_event.wait(every)
+            continue
         try:
             r = tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
             ok = bool((r or {}).get("ok"))
@@ -9289,6 +9313,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     except Exception:
         traceback.print_exc()
         tg.send(chat_id, turn_answer(chat_id, "حصل خطأ عندي. جرّب تاني."))
+    finally:
+        stop_typing.set()
 
 
 # ---------------------------------------------------------------- التشغيل
