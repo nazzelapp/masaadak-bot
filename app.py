@@ -3471,6 +3471,33 @@ def load_env(path=None):
 TG_MUTED = {}  # chat_id -> (until_ts, reason)
 
 
+
+# ---------------------------------------------------------------- حارس الرسايل الطالعة
+OUT_LAST = {}      # chat -> (نص مطبّع، وقت)
+OUT_TIMES = {}     # chat -> [أوقات]
+
+
+def out_guard_ok(chat_id, text):
+    """مفيش نفس السطر مرتين ورا بعض، ومفيش أكتر من 3 رسايل في الدقيقة لنفس الشات."""
+    try:
+        cid = int(chat_id)
+        now = time.time()
+        norm = norm_ins(text)[:200]
+        last = OUT_LAST.get(cid)
+        if last and last[0] == norm and (now - last[1]) < 900:
+            print("OUT-DUP chat=%s text=%s" % (cid, norm[:40]), flush=True)
+            return False
+        times = [t for t in OUT_TIMES.get(cid, []) if now - t < 60]
+        if len(times) >= 3:
+            print("OUT-RATE chat=%s in_minute=%d" % (cid, len(times)), flush=True)
+            return False
+        times.append(now)
+        OUT_TIMES[cid] = times
+        OUT_LAST[cid] = (norm, now)
+        return True
+    except Exception:
+        return True
+
 def tg_muted(chat_id):
     try:
         item = TG_MUTED.get(int(chat_id))
@@ -3542,6 +3569,9 @@ class Telegram:
         chat_for_guard = params.get("chat_id")
         if method == "sendChatAction" and chat_for_guard is not None and tg_muted(chat_for_guard):
             return {"ok": False, "description": "muted locally", "muted": True}
+        if method == "sendMessage" and chat_for_guard is not None:
+            if not out_guard_ok(chat_for_guard, (params or {}).get("text") or ""):
+                return {"ok": False, "description": "blocked by out guard", "guarded": True}
         if chat_for_guard is not None and tg_muted(chat_for_guard):
             left, why = tg_mute_left(chat_for_guard)
             if method in ("sendMessage",) and why == "retry_after" and left <= 8:
@@ -3700,7 +3730,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "buttons-2"
+BUILD = "guard-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -4149,6 +4179,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
 
 
 CB_ERR_LAST = {}
+DL_PROMPT_AT = {}
 
 
 def handle_callback(tg, assistant, cq):
@@ -4324,8 +4355,10 @@ def handle_callback(tg, assistant, cq):
             elif key == "dl":
                 tg.edit(chat_id, mid, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
             elif key == "dl_link":
-                tg.call("sendMessage", {"chat_id": chat_id, "text": "ابعت اللينك في رسالة، وأنا هجيب الجودات.",
-                                        "reply_markup": {"force_reply": True, "input_field_placeholder": "اللينك"}})
+                if time.time() - (DL_PROMPT_AT.get(int(chat_id)) or 0) > 30:
+                    DL_PROMPT_AT[int(chat_id)] = time.time()
+                    tg.call("sendMessage", {"chat_id": chat_id, "text": "ابعت اللينك في رسالة، وأنا هجيب الجودات.",
+                                            "reply_markup": {"force_reply": True, "input_field_placeholder": "اللينك"}})
             elif key == "dl_name":
                 tg.call("sendMessage", {"chat_id": chat_id, "text": "اكتب اسم الحاجة اللي بتدوّر عليها.",
                                         "reply_markup": {"force_reply": True, "input_field_placeholder": "الاسم"}})
@@ -7355,7 +7388,9 @@ class Assistant:
         if cmd == "/del":
             return "ردّ على الرسالة اللي عايز تمسحها واكتب /del."
         if cmd == "/download":
-            self.tg.send_get_id(chat_id, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
+            if time.time() - (DL_PROMPT_AT.get(int(chat_id)) or 0) > 20:
+                DL_PROMPT_AT[int(chat_id)] = time.time()
+                self.tg.send_get_id(chat_id, "أدوات التنزيل — عندك لينك ولا بتدوّر بالاسم؟", keyboard=menu_dl())
             return None
         if cmd == "/quran":
             quran_screen(self.tg, chat_id)
