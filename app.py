@@ -3619,7 +3619,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "specific-1"
+BUILD = "specific-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8496,6 +8496,29 @@ LEVEL_HINT = {
 }
 
 
+STOP_TOK = set("""انت انتي انتا انتم حضرتك يا في من على عن الي اللي ده دي دا كده كدا انا احنا هو هي
+مش ما لا لكن بس علي عليه فيها فيه كان كنت تكون عشان ازاي ايه ايه ليه يعني ولا""".split())
+
+
+def substantive(text):
+    """فيه كلام بيتقتبس؟ (ادعاء، موضوع، اسم) — الشتيمة المجردة لأ."""
+    toks = [w for w in norm_ins(text).split() if len(w) > 2 and w not in STOP_TOK]
+    return len(toks) >= 3 and len((text or "").strip()) >= 22
+
+
+def content_tokens(text):
+    return set(w for w in norm_ins(text).split() if len(w) > 2 and w not in STOP_TOK)
+
+
+def has_fragment(reply, text):
+    """الرد فيه كلمة من كلامه هو؟"""
+    ct = content_tokens(text)
+    if not ct:
+        return True
+    rt = content_tokens(reply)
+    return bool(ct & rt)
+
+
 def comeback(assistant, text, name="", chat_id=0, uid=0):
     """ردّة على شتيمة — خفيفة وبتضحّك، في حدود الخط المسموح."""
     cat, tok = classify_insult(text)
@@ -8575,6 +8598,18 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
         except Exception:
             out = COMEBACK_SAFE
         print("COMEBACK-MS2 ms=%d" % int((time.time() - t0) * 1000), flush=True)
+    if out and substantive(text) and not has_fragment(out, text):
+        print("COMEBACK-NOFRAG-RETRY", flush=True)
+        try:
+            out4 = assistant.model._reply_fast(
+                sys_p + "\nلازم الرد يقتبس كلمة أو حتة من كلامه هو بالظبط (زي: «" + (text or "")[:40] + "») ويقلبها عليه.",
+                [{"role": "user", "content": ask}])
+            if out4 and comeback_clean(out4) and has_fragment(out4, text):
+                out = out4.strip()
+            else:
+                print("COMEBACK-NOFRAG-MISS", flush=True)
+        except Exception:
+            pass
     if out and (too_close(out, prev or []) or too_close(out, today_lines or [])):
         print("COMEBACK-SIM-RETRY", flush=True)
         try:
