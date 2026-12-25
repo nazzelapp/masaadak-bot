@@ -3622,7 +3622,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "speed-2"
+BUILD = "speed-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8726,13 +8726,13 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
         print("COMEBACK-FAST-FAIL %s" % str(e)[:100], flush=True)
     if not out:
         try:
-            out = assistant.model.reply(sys_p, [{"role": "user", "content": ask}])
+            out = fast_model_call(assistant, sys_p, ask, timeout=4)
         except Exception as e:
             print("COMEBACK-FAIL %s" % str(e)[:120], flush=True)
             return canned_comeback(text, chat_id)
     print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
     out = strip_junk((out or "").strip())
-    if out and not comeback_clean(out):
+    if out and not comeback_clean(out) and (time.time() - t0) < 5:
         print("COMEBACK-BAD-RETRY", flush=True)
         try:
             out2 = assistant.model._reply_fast(
@@ -8745,7 +8745,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
         except Exception:
             out = COMEBACK_SAFE
         print("COMEBACK-MS2 ms=%d" % int((time.time() - t0) * 1000), flush=True)
-    if out and substantive(text) and not has_fragment(out, text):
+    if out and substantive(text) and not has_fragment(out, text) and (time.time() - t0) < 5:
         print("COMEBACK-NOFRAG-RETRY", flush=True)
         try:
             out4 = assistant.model._reply_fast(
@@ -8757,7 +8757,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
                 print("COMEBACK-NOFRAG-MISS", flush=True)
         except Exception:
             pass
-    if out and count_ins(out) < 2:
+    if out and count_ins(out) < 2 and (time.time() - t0) < 5:
         print("COMEBACK-ONEJAB-RETRY n=%d" % count_ins(out), flush=True)
         try:
             out5 = assistant.model._reply_fast(
@@ -8772,7 +8772,7 @@ def comeback(assistant, text, name="", chat_id=0, uid=0):
             out = (out.rstrip(" .،") + "،" + tail).strip()
             print("COMEBACK-ONEJAB-PATCH", flush=True)
     chat_lines = chat_lines_get(assistant, chat_id)
-    if out and (too_close(out, prev or []) or too_close(out, today_lines or []) or too_close(out, chat_lines)):
+    if out and (too_close(out, prev or []) or too_close(out, today_lines or []) or too_close(out, chat_lines)) and (time.time() - t0) < 5:
         print("COMEBACK-DUP-CHAT", flush=True)
         print("COMEBACK-SIM-RETRY", flush=True)
         try:
