@@ -3738,7 +3738,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "guard-2"
+BUILD = "offset-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -9591,7 +9591,11 @@ def main():
 
 
         for u in upd.get("result", []):
-            cur_offset = u["update_id"] + 1
+            offset = u["update_id"] + 1
+            try:
+                db.set_setting("poll_offset", str(offset))
+            except Exception:
+                pass
             cq = u.get("callback_query")
             if cq:
                 try:
@@ -9654,11 +9658,6 @@ def main():
                 traceback.print_exc()
             assistant.scope_mem = mem
             assistant.scope_owner = (mem == assistant.owner_id) or (not is_group and chat_id == assistant.owner_id)
-            offset = cur_offset
-            try:
-                db.set_setting("poll_offset", str(cur_offset))
-            except Exception:
-                pass
             try:
                 before = getattr(tg, "sent_n", 0)
                 assistant._addressed = False
