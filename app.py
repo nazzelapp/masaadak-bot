@@ -3613,7 +3613,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "react-1"
+BUILD = "react-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8124,10 +8124,33 @@ def comeback(assistant, text, name="", chat_id=0):
             return ""
     print("COMEBACK-MS ms=%d" % int((time.time() - t0) * 1000), flush=True)
     out = (out or "").strip()
+    if out and not comeback_clean(out):
+        print("COMEBACK-BAD-RETRY", flush=True)
+        try:
+            out2 = assistant.model._reply_fast(
+                sys_p + "\nالتزم بالخط المسموح: ممنوع أي إشارة للأسرة أو الأصل أو اللون أو الدين.",
+                [{"role": "user", "content": ask}])
+            if out2 and comeback_clean(out2):
+                out = out2.strip()
+            else:
+                out = COMEBACK_SAFE
+        except Exception:
+            out = COMEBACK_SAFE
+        print("COMEBACK-MS2 ms=%d" % int((time.time() - t0) * 1000), flush=True)
     if not out or out in ("...", "…"):
         return ""
     print("COMEBACK chat=%s out=%d" % (getattr(assistant, "scope_mem", 0) or 0, len(out)), flush=True)
     return out
+
+
+COMEBACK_BAD = ("امك", "أمك", "ابوك", "أبوك", "اختك", "أختك", "اصلك", "أصلك", "اهلك", "أهلك",
+                "ولاد", "دين", "ربنا", "ملة", "ابيض", "أبيض", "اسود", "أسود", "قذر", "حقير", "عبيط")
+COMEBACK_SAFE = "كلامك ده يتحكي في البيت مش هنا، خد نفسك وارجع اتكلم عدل 🫡"
+
+
+def comeback_clean(out):
+    t = _norm_name(out or "")
+    return bool(t) and not any(b in t for b in COMEBACK_BAD)
 
 
 INSULT_SEEN = {}
