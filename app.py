@@ -4008,7 +4008,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "safe-2"
+BUILD = "safe-3"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -4390,15 +4390,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                     assistant.db.set_setting("cool:groq:%s" % chat_id, str(time.time()))
                 except Exception:
                     pass
-            msg = None
-            if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
-                try:
-                    assistant.db.add_queue(chat_id, mem, text)
-                    print("QUEUED chat=%s" % chat_id, flush=True)
-                    msg = "الخدمة مزحومة دلوقتي 🫡 سبتلك رسالتك محفوظة، وهبعتلك الجواب أول ما الدنيا تهدى."
-                except Exception:
-                    traceback.print_exc()
-            msg = msg or getattr(e, "friendly", None) or assistant.explain_error(str(e))
+            msg = getattr(e, "friendly", None) or "الخدمة مزحومة دلوقتي 🫡 جرّب تاني بعد شوية."
+            # نجرب رد مباشر قبل ما نحفظ الرسالة في الطابور — عشان مايبقاش فيه ردّين
             try:
                 retry = assistant.model.reply(system, messages, hint=hint)
                 if retry:
@@ -4406,6 +4399,14 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                     return retry
             except Exception:
                 pass
+            # لسه فاشل: ساعتها بس نحفظها في الطابور
+            if getattr(e, "status", None) in (503, 429) or "all providers failed" in str(e):
+                try:
+                    assistant.db.add_queue(chat_id, mem, text)
+                    print("QUEUED chat=%s" % chat_id, flush=True)
+                    msg = "الخدمة مزحومة دلوقتي 🫡 سبتلك رسالتك محفوظة، وهبعتلك الجواب أول ما الدنيا تهدى."
+                except Exception:
+                    traceback.print_exc()
             live.finish(turn_answer(chat_id, msg), answer_keyboard())
             return msg
         except Exception as e:
