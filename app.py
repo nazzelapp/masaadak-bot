@@ -452,7 +452,7 @@ class Store:
 
     def restore_from_turso(self):
         """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
-        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings", "group_notes", "person_notes", "group_log"]
+        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings", "group_notes", "person_notes", "group_log"]  # الطابور مش بيتنقل: ردود قديمة
         for table in tables:
             try:
                 local = self.db._conn.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
@@ -2424,6 +2424,16 @@ RETRY_STATUS = (429, 500, 502, 503, 504)
 FATAL_STATUS = (400, 401, 403)
 
 
+def _norm_msgs(messages, fallback=""):
+    """تنضيف الرسايل قبل أي مزود: لازم تبدأ برسالة مستخدم وتنتهي برسالة مستخدم."""
+    msgs = [dict(m) for m in (messages or []) if (m.get("content") or "").strip()]
+    while msgs and msgs[0].get("role") == "assistant":
+        msgs.pop(0)
+    if not msgs or msgs[-1].get("role") != "user":
+        msgs.append({"role": "user", "content": fallback or "كمّل"})
+    return msgs
+
+
 def _bounded_stream(gen, first_deadline=20.0, total_deadline=55.0):
     """بيسحب من ستريم الموديل بحد زمني. لو الاتصال اتعلّق من غير ما يبعت أول كلمة،
     بنرفع TimeoutError عشان نروح لمزود تاني — بدل ما الرد يعلّق دقايق."""
@@ -2663,6 +2673,7 @@ class Model:
 
     def stream(self, system, messages, hint=""):
         """بيدّي الكلام قطعة قطعة. لو مزود وقع، بينقل للي بعده. بيرجع نص كامل في الآخر."""
+        messages = _norm_msgs(messages)
         cands = self._candidates(hint)
         for provider, model in cands:
             if not _healthy(provider + ":" + model):
@@ -3997,7 +4008,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "praise-1"
+BUILD = "safe-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -4369,6 +4380,11 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                 live.set("".join(parts))
                 last_at = time.time()
         except brain.ModelError as e:
+            if getattr(assistant, "_owner_msg", False):
+                _line = owner_calm_line(assistant, chat_id)
+                print("OWNER-FAIL-CALM chat=%s" % chat_id, flush=True)
+                live.finish(turn_answer(chat_id, _line), answer_keyboard())
+                return _line
             if "groq" in str(e).lower() or True:
                 try:
                     assistant.db.set_setting("cool:groq:%s" % chat_id, str(time.time()))
@@ -4394,6 +4410,11 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
             return msg
         except Exception as e:
             traceback.print_exc()
+            if getattr(assistant, "_owner_msg", False):
+                _line = owner_calm_line(assistant, chat_id)
+                print("OWNER-ERR-CALM chat=%s" % chat_id, flush=True)
+                live.finish(turn_answer(chat_id, _line), answer_keyboard())
+                return _line
             msg = assistant.explain_error(str(e))
             live.finish(turn_answer(chat_id, msg), answer_keyboard())
             return msg
@@ -4418,7 +4439,8 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                 break
             live.reset()
     if not answer:
-        answer = "مش قادر أكمّل الرد دلوقتي. جرّب تاني."
+        answer = (owner_calm_line(assistant, chat_id) if getattr(assistant, "_owner_msg", False)
+                  else "مش قادر أكمّل الرد دلوقتي. جرّب تاني.")
     try:
         if any(w in (answer or "") for w in MORAL_WORDS):
             log_lex_miss(assistant, chat_id, text, "lecture-in-reply")
@@ -6188,7 +6210,12 @@ def song_query(text):
         return None
     if any(q in low for q in ("؟", "ايه ", "ليه ", "ازاي ", "امتى ", "مين ")):
         return None
-    if not any(v in low for v in SONG_VERBS):
+    _toks0 = [w.strip(":.-،,") for w in low.split() if w.strip(":.-،,")]
+    _first = _toks0[0] if _toks0 else ""
+    _hint = any(h in low for h in SONG_HINTS)
+    _strong = ("نزّل", "نزل", "حمّل", "حمل", "هات", "جيب", "شغل", "دور", "ابحث")
+    # لازم طلب صريح: فعل تنزيل/بحث في أول الكلام، أو كلمة دالة على أغنية/فيديو
+    if _first not in _strong and not (_hint and len(_toks0) <= 6):
         return None
     stop = set(SONG_HINTS) | set(SONG_VERBS) | {"لي", "على", "عن", "من", "فضلك", "لو", "سمحت", "يا", "فيديو", "مقطع"}
     toks = []
@@ -7398,7 +7425,12 @@ def song_query(text):
         return None
     if any(q in low for q in ("؟", "ايه ", "ليه ", "ازاي ", "امتى ", "مين ")):
         return None
-    if not any(v in low for v in SONG_VERBS):
+    _toks0 = [w.strip(":.-،,") for w in low.split() if w.strip(":.-،,")]
+    _first = _toks0[0] if _toks0 else ""
+    _hint = any(h in low for h in SONG_HINTS)
+    _strong = ("نزّل", "نزل", "حمّل", "حمل", "هات", "جيب", "شغل", "دور", "ابحث")
+    # لازم طلب صريح: فعل تنزيل/بحث في أول الكلام، أو كلمة دالة على أغنية/فيديو
+    if _first not in _strong and not (_hint and len(_toks0) <= 6):
         return None
     stop = set(SONG_HINTS) | set(SONG_VERBS) | {"لي", "على", "عن", "من", "فضلك", "لو", "سمحت", "يا", "فيديو", "مقطع"}
     toks = []
@@ -8402,6 +8434,94 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/ownerprobe"):
+                import urllib.parse as _upow
+
+                qs = _upow.parse_qs(_upow.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cid = int(qs.get("c", ["0"])[0] or 0)
+                        n = int(qs.get("n", ["5"])[0] or 5)
+                        fail = qs.get("fail", ["0"])[0] == "1"
+                        ids = owner_ids(assistant)
+                        owner_uid = ids[0] if ids else int(assistant.owner_id or 0)
+                        assistant.db.set_setting("ownercalm:%s" % cid, "[]")
+
+                        class _Cap3:
+                            sent_n = 0
+
+                            def __init__(self):
+                                self.out = []
+
+                            def send(self, chat_id, text, html=False):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return {"ok": True}
+
+                            def send_get_id(self, chat_id, text, html=False, keyboard=None):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return len(self.out)
+
+                            def edit(self, chat_id, mid, text, html=False, keyboard=None):
+                                self.out.append(text)
+                                return True
+
+                            def call(self, method, params=None, timeout=70, files=None):
+                                return {"ok": True}
+
+                        def _run(txt, i):
+                            cap = _Cap3()
+                            m = {"message_id": 900 + i, "chat": {"id": cid, "type": "supergroup"},
+                                 "from": {"id": owner_uid, "first_name": "بِحيري", "username": "l_I_U_I_l"},
+                                 "text": txt}
+                            assistant.scope_mem = -abs(int(owner_uid))
+                            assistant.scope_chat = cid
+                            assistant.scope_uid = owner_uid
+                            assistant.scope_name = "بِحيري"
+                            assistant.scope_reply = None
+                            assistant.scope_owner = False
+                            assistant._addressed = True
+                            try:
+                                handle_message(cap, assistant, cid, txt, m)
+                            except Exception as e:
+                                return {"i": i, "text": txt, "error": str(e)[:200]}
+                            replies = [x for x in cap.out if x and x.strip() not in ("…", "...")]
+                            return {"i": i, "text": txt, "n_replies": len(replies),
+                                    "reply": replies[-1] if replies else "",
+                                    "all_replies": replies,
+                                    "from_pool": any(pl in (replies[-1] if replies else "") for pl in OWNER_CALM)}
+
+                        rows = []
+                        if not fail:
+                            for i in range(n):
+                                rows.append(_run("انت كلب و حمار و غبي", i + 1))
+                        else:
+                            _orig = assistant.model.stream
+
+                            def _boom(*a, **k):
+                                raise brain.ModelError("all providers failed", status=503)
+
+                            try:
+                                assistant.model.stream = _boom
+                                rows.append(_run("الامتحان بكرة وانا مفتحتش الكتاب", 1))
+                            finally:
+                                assistant.model.stream = _orig
+                        out = {"ok": True, "chat": cid, "owner_uid": owner_uid, "fail_mode": fail, "rows": rows,
+                               "all_pool": all(r.get("from_pool") for r in rows if "error" not in r),
+                               "all_single": all(r.get("n_replies") == 1 for r in rows if "error" not in r)}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:300]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/praiseprobe"):
                 import urllib.parse as _upp
 
@@ -8442,12 +8562,12 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                                 return {"ok": True}
 
                         texts = [
-                            "الامتحان بكرة وانا لسه مفتحتش الكتاب",
                             "انا شايف اننا نذاكر الفصل الرابع الاول",
-                            "هكتب الملزمة وابعتها لكم",
+                            "هجيب الملزمة وابعتها لكم",
+                            "خلاص انا فاهمها كده",
                             "المعادلة دي حلها بيطلع سالب، حد يفهمني ليه",
                             "انا هبدأ من اول الدرس تاني",
-                            "خلاص انا فاهمها كده",
+                            "الامتحان بكرة وانا لسه مفتحتش الكتاب",
                         ]
                         rows = []
                         for i in range(n):
@@ -9251,7 +9371,18 @@ def queue_loop(assistant, db, tg):
     time.sleep(30)
     while True:
         try:
-            for item in db.pending_queue(3):
+            for item in db.pending_queue(1):
+                # رد قديم محفوظ من ساعات = مش هينفع يتبعت دلوقتي
+                try:
+                    import datetime as _dtq
+                    _ts = item.get("ts") or ""
+                    _age = (_dtq.datetime.now() - _dtq.datetime.strptime(_ts, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                except Exception:
+                    _age = 0
+                if _age > 900:
+                    db.finish_queue(item["id"])
+                    print("QUEUE drop-old id=%s age=%ds" % (item["id"], int(_age)), flush=True)
+                    continue
                 if item["tries"] >= 6:
                     tg.send(item["chat_id"], "معلش، المزودين كلهم واقفين من بدري 😔 مش قادر أجيب الجواب دلوقتي. جرّب تاني بعد شوية.")
                     db.finish_queue(item["id"])
@@ -10356,9 +10487,10 @@ def owner_calm_line(assistant, chat_id):
         used = []
     used = used[-10:]
     avail = [i for i in range(len(OWNER_CALM)) if i not in used]
-    if not avail:
+    if not avail:  # البركة خلصت: مانمنعش الرد، بس مانكررش آخر واحد
+        last = used[-1] if used else None
+        avail = [i for i in range(len(OWNER_CALM)) if i != last]
         used = []
-        avail = list(range(len(OWNER_CALM)))
     idx = avail[int(time.time() * 1000) % len(avail)]
     used.append(idx)
     try:
@@ -10378,6 +10510,8 @@ def seed_owner_ids(assistant):
     except Exception:
         traceback.print_exc()
 
+
+PRAISE_ON = False  # مقفول لحد ما الديدوب والدوبل يتظبطوا
 
 OWNER_PRAISE = [
     "محمد ده دماغ، اسمعوا كلامه",
@@ -10404,6 +10538,8 @@ OWNER_PRAISE = [
 def owner_praise_line(assistant, chat_id, msg, text):
     """مدح خفيف للمالك في الجروبات بس — مش كل مرة، وبسقف زمني، ومش في وقت جد."""
     try:
+        if not PRAISE_ON:
+            return ""
         if int(chat_id) >= 0:
             return ""
         if not is_owner(assistant, msg):
@@ -10458,6 +10594,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
     t0 = time.time()
     turn_set(chat_id, msg)
     _frm = (msg or {}).get("from") or {}
+    if _frm.get("is_bot") and is_self_bot(assistant, _frm):
+        return
     if _frm.get("is_bot") and not is_self_bot(assistant, _frm):
         if int(chat_id) < 0:
             record_group_msg(assistant, chat_id, msg, text, is_bot=1)
@@ -10645,6 +10783,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send_get_id(chat_id, "تحت أمرك — عايز إيه؟",
                                keyboard=[[{"text": "📖 سورة", "callback_data": "mn|quran"}, {"text": "⬇️ تنزيل", "callback_data": "mn|dl"}],
                                          [{"text": "🎮 ألعاب", "callback_data": "gm|menu"}, {"text": "🏆 الترتيب", "callback_data": "gm|top"}]])
+            elif kind == "unclear" and len([w for w in (text or "").split() if w]) >= 4:
+                kind = "chat"  # جملة كاملة مش مبهمة — تروح للرد العادي
             elif kind == "unclear":
                 tg.send_get_id(chat_id, "مش متأكد فهمت — قصدك إيه؟",
                                keyboard=[[{"text": "📖 سورة", "callback_data": "mn|quran"}, {"text": "⬇️ تنزيل", "callback_data": "mn|dl"}],
@@ -10728,6 +10868,8 @@ def main():
     if not me.get("ok"):
         print("التوكن مش شغال: %s" % me.get("description"))
         sys.exit(1)
+    assistant.bot_username = me["result"].get("username") or ""
+    assistant.bot_id = me["result"].get("id")
     print("شغال باسم @%s — سيب الشاشة مفتوحة. للإيقاف: Ctrl+C" % me["result"].get("username"))
     try:
         tg.admin_chat = assistant.admin_id or 0
@@ -10786,8 +10928,44 @@ def main():
             except Exception:
                 print("WORKQ-FULL drop update=%s" % u.get("update_id"), flush=True)
 
+def _seen_update(assistant, uid):
+    """دوبل بروتيكشن على update_id: نفس التحديث مايتعالجش مرتين لو اتكرر من تليجرام."""
+    try:
+        key = "seen_upd"
+        seen = json.loads(assistant.db.get_setting(key) or "[]")
+        if uid in seen:
+            print("UPD-DUP id=%s" % uid, flush=True)
+            return True
+        seen.append(uid)
+        assistant.db.set_setting(key, json.dumps(seen[-300:]))
+    except Exception:
+        pass
+    return False
+
+
+def _is_self_msg(assistant, msg):
+    """رسالة من البوت نفسه؟ تليجرام مش المفروض يبعتها، بس لو وصلت نتجاهلها تماماً."""
+    frm = (msg or {}).get("from") or {}
+    if not frm.get("is_bot"):
+        return False
+    un = (frm.get("username") or "").lower()
+    me = (getattr(assistant, "bot_username", "") or "").lower()
+    if me and un == me:
+        return True
+    try:
+        return bool(assistant.bot_id) and int(frm.get("id") or 0) == int(assistant.bot_id)
+    except Exception:
+        return False
+
+
 def _handle_update(tg, assistant, db, u):
     """معالجة تحديث واحد — بتشتغل في ثريد لوحده عشان الاستقبال مايقفش أبداً."""
+    if _seen_update(assistant, u.get("update_id")):
+        return
+    _m = u.get("message") or u.get("edited_message") or {}
+    if _m and _is_self_msg(assistant, _m):
+        print("SELF-MSG ignored", flush=True)
+        return
     cq = u.get("callback_query")
     if cq:
         try:
