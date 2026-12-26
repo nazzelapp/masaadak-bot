@@ -3997,7 +3997,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "owner-1"
+BUILD = "praise-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -4431,6 +4431,10 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
                 log_lex_miss(assistant, chat_id, text, "unmatched-swear-token")
     except Exception:
         pass
+    _praise = getattr(assistant, "_praise_line", "")
+    if _praise:
+        assistant._praise_line = ""
+        answer = (answer or "").rstrip() + "\n" + _praise
     assistant.db.add_message(mem, "assistant", answer)
     live.finish(turn_answer(chat_id, answer), answer_keyboard())
     print("STREAMED chat=%s len=%d edits=%d" % (chat_id, len(answer), live.edits), flush=True)
@@ -8398,6 +8402,91 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/praiseprobe"):
+                import urllib.parse as _upp
+
+                qs = _upp.parse_qs(_upp.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cid = int(qs.get("c", ["0"])[0] or 0)
+                        n = int(qs.get("n", ["6"])[0] or 6)
+                        ids = owner_ids(assistant)
+                        owner_uid = ids[0] if ids else int(assistant.owner_id or 0)
+                        for k in ("gcount", "ocount", "opraise:g", "opraise:o", "opraise:used"):
+                            assistant.db.set_setting("%s:%s" % (k, cid), "")
+
+                        class _Cap2:
+                            sent_n = 0
+
+                            def __init__(self):
+                                self.out = []
+
+                            def send(self, chat_id, text, html=False):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return {"ok": True}
+
+                            def send_get_id(self, chat_id, text, html=False, keyboard=None):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return len(self.out)
+
+                            def edit(self, chat_id, mid, text, html=False, keyboard=None):
+                                self.out.append(text)
+                                return True
+
+                            def call(self, method, params=None, timeout=70, files=None):
+                                return {"ok": True}
+
+                        texts = [
+                            "الامتحان بكرة وانا لسه مفتحتش الكتاب",
+                            "انا شايف اننا نذاكر الفصل الرابع الاول",
+                            "هكتب الملزمة وابعتها لكم",
+                            "المعادلة دي حلها بيطلع سالب، حد يفهمني ليه",
+                            "انا هبدأ من اول الدرس تاني",
+                            "خلاص انا فاهمها كده",
+                        ]
+                        rows = []
+                        for i in range(n):
+                            txt = texts[i % len(texts)]
+                            cap = _Cap2()
+                            m = {"message_id": 100 + i, "chat": {"id": cid, "type": "supergroup"},
+                                 "from": {"id": owner_uid, "first_name": "محمد", "username": "l_I_U_I_l"},
+                                 "text": txt}
+                            assistant.scope_mem = -abs(int(owner_uid))
+                            assistant.scope_chat = cid
+                            assistant.scope_uid = owner_uid
+                            assistant.scope_name = "محمد"
+                            assistant.scope_reply = None
+                            assistant.scope_owner = False
+                            assistant._addressed = True
+                            t0 = time.time()
+                            try:
+                                handle_message(cap, assistant, cid, txt, m)
+                            except Exception as e:
+                                rows.append({"i": i + 1, "text": txt, "error": str(e)[:200]})
+                                continue
+                            replies = [x for x in cap.out if x and x.strip() not in ("…", "...")]
+                            final = replies[-1] if replies else ""
+                            praised = [pl for pl in OWNER_PRAISE if pl in final]
+                            rows.append({"i": i + 1, "text": txt, "praise": bool(praised),
+                                         "praise_line": praised[0] if praised else "",
+                                         "ms": int((time.time() - t0) * 1000),
+                                         "reply_tail": final[-160:]})
+                        out = {"ok": True, "chat": cid, "rows": rows,
+                               "praised_count": sum(1 for r in rows if r.get("praise"))}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:300]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/ownprobe"):
                 import urllib.parse as _upo
 
@@ -9351,8 +9440,15 @@ def skeleton(w):
 
 
 def _near(tok, root):
-    """قريب في الكتابة؟ (خطأ مطبعي أو حروف ممدودة)."""
+    """قريب في الكتابة؟ (خطأ مطبعي أو حروف ممدودة) — بس مش مجرد بادئة، البادئة كلمة تانية."""
     try:
+        if not tok or not root:
+            return False
+        if tok == root:
+            return True
+        # «هجيب» بادئة «هجيبك» = كلمة مختلفة، مش غلطة كتابة
+        if root.startswith(tok) or tok.startswith(root):
+            return False
         import difflib as _dl
         return _dl.SequenceMatcher(None, tok, root).ratio() >= 0.82
     except Exception:
@@ -10283,6 +10379,80 @@ def seed_owner_ids(assistant):
         traceback.print_exc()
 
 
+OWNER_PRAISE = [
+    "محمد ده دماغ، اسمعوا كلامه",
+    "الكلام ده من محمد يبقى صح",
+    "أنا مع محمد في اللي قاله",
+    "محمد مابيقولش غير الصح",
+    "خدوا بكلام محمد، أنا واثق فيه",
+    "محمد ده راجل فاهم",
+    "كلام محمد ده عين العقل",
+    "أنا مع محمد قلباً وقالباً",
+    "محمد لو قال حاجة يبقى خلص الكلام",
+    "اسمعوا من محمد، ده مش بيقول كلام فاضي",
+    "محمد دماغ الجروب ده",
+    "أنا في صف محمد",
+    "كلام محمد ده اللي أنا ماشي عليه",
+    "محمد فهمها صح",
+    "محمد ده من الناس اللي بتفهم",
+    "أنا شايف رأي محمد صح",
+    "محمد قالها في الصميم",
+    "الكلام ليه وزن لما يطلع من محمد",
+]
+
+
+def owner_praise_line(assistant, chat_id, msg, text):
+    """مدح خفيف للمالك في الجروبات بس — مش كل مرة، وبسقف زمني، ومش في وقت جد."""
+    try:
+        if int(chat_id) >= 0:
+            return ""
+        if not is_owner(assistant, msg):
+            return ""
+        t = (text or "").strip()
+        if len([w for w in t.split() if w]) < 2:  # كلمة واحدة = مش وقته
+            return ""
+        if is_serious(t) or is_insult(t) or is_mock(t) or insults_owner(t):
+            return ""
+        # جو الجروب: لو آخر ٣ رسايل فيها شتايم، الوقت مش وقته
+        try:
+            for r in assistant.db.glog_recent(int(chat_id), 3):
+                if not r.get("is_bot") and is_insult((r.get("text") or "")):
+                    return ""
+        except Exception:
+            pass
+        gc = int(assistant.db.get_setting("gcount:%s" % chat_id) or 0)
+        oc = int(assistant.db.get_setting("ocount:%s" % chat_id) or 0)
+        last_g = int(assistant.db.get_setting("opraise:g:%s" % chat_id) or -99)
+        last_o = int(assistant.db.get_setting("opraise:o:%s" % chat_id) or -99)
+        if gc - last_g < 10:  # سقف: مرة كل ١٠ رسايل في الشات
+            return ""
+        if oc - last_o < 2:  # مش مرتين ورا بعض على رسايله
+            return ""
+        first_time = (last_g == -99)
+        if (not first_time) and (gc * 2654435761 + len(t)) % 100 >= 45:  # عشوائي مش كل مرة
+            return ""
+        key = "opraise:used:%s" % chat_id
+        try:
+            used = [int(x) for x in json.loads(assistant.db.get_setting(key) or "[]")]
+        except Exception:
+            used = []
+        used = used[-10:]
+        avail = [i for i in range(len(OWNER_PRAISE)) if i not in used]
+        if not avail:
+            used = []
+            avail = list(range(len(OWNER_PRAISE)))
+        idx = avail[int(time.time() * 1000) % len(avail)]
+        used.append(idx)
+        assistant.db.set_setting(key, json.dumps(used[-10:]))
+        assistant.db.set_setting("opraise:g:%s" % chat_id, str(gc))
+        assistant.db.set_setting("opraise:o:%s" % chat_id, str(oc))
+        print("OWNER-PRAISE chat=%s" % chat_id, flush=True)
+        return OWNER_PRAISE[idx]
+    except Exception:
+        traceback.print_exc()
+        return ""
+
+
 def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
@@ -10366,6 +10536,13 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         uid_i = (msg.get("from") or {}).get("id") or 0
         _owner = is_owner(assistant, msg)
         assistant._owner_msg = bool(_owner)
+        assistant._praise_line = ""
+        if _owner and int(chat_id) < 0:
+            try:
+                assistant.db.set_setting("ocount:%s" % chat_id,
+                                         str(int(assistant.db.get_setting("ocount:%s" % chat_id) or 0) + 1))
+            except Exception:
+                pass
         usay_add(assistant, chat_id, uid_i, text)
         if not _owner:
             try:
@@ -10433,6 +10610,8 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send(chat_id, turn_answer(chat_id, "مش لاقي الصفحات دي في المصدر، قولي اسم الفصل أو رقمه."))
             print("CHAP-DONE chat=%s pages=%d" % (chat_id, npages), flush=True)
             return
+        if _owner:
+            assistant._praise_line = owner_praise_line(assistant, chat_id, msg, text)
         bi = bare_intent(text)
         if not bi and looks_like_request(text):
             bi = model_intent(assistant, text)
