@@ -3087,6 +3087,22 @@ def page_html(token):
     return PAGE.replace("__TOKEN__", token)
 
 
+# ---------------------------------------------------------------- صفحة الكويز (ستاتيك)
+_QUIZ_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz.html")
+_quiz_cache = {"body": None}
+
+
+def quiz_html():
+    """صفحة كويز ستاتيك بتتقدّم من نفس السيرفر (بدون توكن وبدون أي خطوة زيادة)."""
+    if _quiz_cache["body"] is None:
+        try:
+            with open(_QUIZ_FILE, "r", encoding="utf-8") as f:
+                _quiz_cache["body"] = f.read()
+        except Exception:
+            _quiz_cache["body"] = ""
+    return _quiz_cache["body"]
+
+
 def sse(obj):
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
 
@@ -3112,6 +3128,19 @@ def handle(handler, assistant, token):
         handler.end_headers()
         handler.wfile.write(body)
         return True
+
+    if path in ("/quiz", "/quiz/", "/quiz.html"):
+        page = quiz_html()
+        if page:
+            body = page.encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/html; charset=utf-8")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            handler.wfile.write(body)
+            return True
 
     if path.startswith("/api/") and handler.headers.get("X-HK-Token") != token:
         _json(handler, {"error": "forbidden"}, 403)
