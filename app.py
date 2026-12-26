@@ -3997,7 +3997,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "memlog-1"
+BUILD = "owner-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8398,6 +8398,83 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+            if self.path.startswith("/ownprobe"):
+                import urllib.parse as _upo
+
+                qs = _upo.parse_qs(_upo.urlparse(self.path).query)
+                out = {"ok": False}
+                try:
+                    if qs.get("tok", [""])[0] != web_token:
+                        out = {"ok": False, "error": "bad token"}
+                    else:
+                        cid = int(qs.get("c", ["0"])[0] or 0)
+
+                        class _Cap:
+                            sent_n = 0
+
+                            def __init__(self):
+                                self.out = []
+
+                            def send(self, chat_id, text, html=False):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return {"ok": True}
+
+                            def send_get_id(self, chat_id, text, html=False, keyboard=None):
+                                self.sent_n += 1
+                                self.out.append(text)
+                                return len(self.out)
+
+                            def edit(self, chat_id, mid, text, html=False, keyboard=None):
+                                self.out.append(text)
+                                return True
+
+                            def call(self, method, params=None, timeout=70, files=None):
+                                return {"ok": True}
+
+                        ids = owner_ids(assistant)
+                        owner_uid = ids[0] if ids else int(assistant.owner_id or 0)
+                        cases = [
+                            {"who": "owner", "uid": owner_uid, "un": "l_I_U_I_l", "text": "انت بليد"},
+                            {"who": "owner", "uid": owner_uid, "un": "l_I_U_I_l", "text": "انت فاشل"},
+                            {"who": "owner", "uid": owner_uid, "un": "l_I_U_I_l", "text": "يا غبي يا بليد"},
+                            {"who": "other", "uid": 8608527342, "un": "someone", "text": "انت بليد"},
+                        ]
+                        results = []
+                        for cs in cases:
+                            cap = _Cap()
+                            m = {"message_id": 1, "chat": {"id": cid, "type": "supergroup"},
+                                 "from": {"id": cs["uid"], "first_name": "محمد" if cs["who"] == "owner" else "أحمد",
+                                          "username": cs["un"]},
+                                 "text": cs["text"]}
+                            assistant.scope_mem = -abs(int(cs["uid"]))
+                            assistant.scope_chat = cid
+                            assistant.scope_uid = cs["uid"]
+                            assistant.scope_name = m["from"]["first_name"]
+                            assistant.scope_reply = None
+                            assistant.scope_owner = False
+                            assistant._addressed = True
+                            t0 = time.time()
+                            try:
+                                handle_message(cap, assistant, cid, cs["text"], m)
+                            except Exception as e:
+                                results.append({"who": cs["who"], "text": cs["text"], "error": str(e)[:200]})
+                                continue
+                            results.append({"who": cs["who"], "text": cs["text"],
+                                            "is_owner": is_owner(assistant, m),
+                                            "ms": int((time.time() - t0) * 1000),
+                                            "replies": [x for x in cap.out if x and x.strip() not in ("…", "...")]})
+                        out = {"ok": True, "owner_uid": owner_uid, "owner_ids": ids,
+                               "owner_usernames": owner_usernames(assistant), "cases": results}
+                except Exception as e:
+                    out = {"ok": False, "error": str(e)[:300]}
+                raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if self.path.startswith("/gprobe"):
                 import urllib.parse as _upgm
 
@@ -10107,6 +10184,105 @@ def handle_rival(tg, assistant, chat_id, text, msg):
         traceback.print_exc()
 
 
+# ---------------------------------------------------------------- هوية المالك (قبل أي مسار شتايم)
+OWNER_CALM = [
+    "عادي يعم ولا يهمك 🦅",
+    "انت سيدي والله ❤️",
+    "معلش يا باشا، أنا تحت أمرك 🙏",
+    "ولا يهمك يا غالي، كلامك على راسي",
+    "يا باشا انت تأمر، أنا في الخدمة 🫡",
+    "حصل خير يا صاحبي، متزعلش",
+    "انت اللي بتدلع، أنا مبسوط بكلامك",
+    "يا كبير، أنا مش هرد على حاجة منك غير بالحب ❤️",
+    "تمام يا باشا، خلاص مفيش زعل",
+    "أنا آسف لو ضايقتك، انت سيدي",
+    "كلامك صح يا كبير، أنا معاك",
+    "ولا يهمك، أنا فداك يا باشا 🦅",
+    "يا غالي، كل حاجة منك تمام",
+    "تحت أمرك يا كبير، قولي بس",
+]
+
+
+def owner_ids(assistant):
+    """كل أرقام المالك — من الإعدادات (لستة) ورقم المالك الأساسي."""
+    ids = []
+    try:
+        raw = assistant.db.get_setting("owner_ids") or ""
+        if raw:
+            ids = [int(x) for x in json.loads(raw)]
+    except Exception:
+        ids = []
+    try:
+        if assistant.owner_id and int(assistant.owner_id) not in ids:
+            ids.append(int(assistant.owner_id))
+    except Exception:
+        pass
+    return ids
+
+
+def owner_usernames(assistant):
+    """أسماء المالك (fallback لو الرقم مش معروف)."""
+    names = []
+    try:
+        raw = assistant.db.get_setting("owner_usernames") or ""
+        if raw:
+            names = [str(x).strip().lower().lstrip("@") for x in json.loads(raw) if str(x).strip()]
+    except Exception:
+        names = []
+    for extra in ("l_i_u_i_l",):
+        if extra not in names:
+            names.append(extra)
+    return names
+
+
+def is_owner(assistant, msg):
+    """المالك؟ بالرقم الأول، وباليوزرنيم كخطة تانية. شغال في أي شات وأي جروب."""
+    frm = (msg or {}).get("from") or {}
+    uid = frm.get("id")
+    try:
+        if uid and int(uid) in owner_ids(assistant):
+            return True
+    except Exception:
+        pass
+    un = (frm.get("username") or "").strip().lower().lstrip("@")
+    if un and un in owner_usernames(assistant):
+        return True
+    return False
+
+
+def owner_calm_line(assistant, chat_id):
+    """رد هادي للمالك — مش بيتكرر خلال آخر ١٠ ردود في نفس الشات."""
+    key = "ownercalm:%s" % chat_id
+    used = []
+    try:
+        used = [int(x) for x in json.loads(assistant.db.get_setting(key) or "[]")]
+    except Exception:
+        used = []
+    used = used[-10:]
+    avail = [i for i in range(len(OWNER_CALM)) if i not in used]
+    if not avail:
+        used = []
+        avail = list(range(len(OWNER_CALM)))
+    idx = avail[int(time.time() * 1000) % len(avail)]
+    used.append(idx)
+    try:
+        assistant.db.set_setting(key, json.dumps(used[-10:]))
+    except Exception:
+        pass
+    return OWNER_CALM[idx]
+
+
+def seed_owner_ids(assistant):
+    """يحفظ لستة أرقام وأسماء المالك في الإعدادات أول ما يقوم البوت."""
+    try:
+        ids = owner_ids(assistant)
+        assistant.db.set_setting("owner_ids", json.dumps(ids))
+        assistant.db.set_setting("owner_usernames", json.dumps(owner_usernames(assistant)))
+        print("OWNER-IDS %s usernames=%s" % (ids, owner_usernames(assistant)), flush=True)
+    except Exception:
+        traceback.print_exc()
+
+
 def handle_message(tg, assistant, chat_id, text, msg=None):
     """رسالة واحدة: يا ستريمنج في رسالة واحدة بتتعدّل، يا مسار الأدوات بمراحله."""
     t0 = time.time()
@@ -10188,18 +10364,26 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                      or is_mock(text))
         assistant._addressed = bool(addressed) or int(chat_id) > 0
         uid_i = (msg.get("from") or {}).get("id") or 0
+        _owner = is_owner(assistant, msg)
+        assistant._owner_msg = bool(_owner)
         usay_add(assistant, chat_id, uid_i, text)
-        try:
-            maybe_react(tg, chat_id, msg, text, addressed)
-        except Exception:
-            pass
+        if not _owner:
+            try:
+                maybe_react(tg, chat_id, msg, text, addressed)
+            except Exception:
+                pass
+        loose_ins = (not is_insult(text)) and any(w in norm_ins(text) for w in WATCH_STEMS)
+        if _owner and (insults_owner(text) or is_insult(text) or is_mock(text) or loose_ins):
+            line = owner_calm_line(assistant, chat_id)
+            print("OWNER-CALM chat=%s" % chat_id, flush=True)
+            tg.send(chat_id, turn_answer(chat_id, line))
+            return
         if insults_owner(text):
             uid_i = (msg.get("from") or {}).get("id") or 0
             if True:
                 out = owner_defense(assistant, text, (msg.get("from") or {}).get("first_name") or "")
                 tg.send(chat_id, turn_answer(chat_id, out or never_silent_line(text)))
             return
-        loose_ins = (not is_insult(text)) and any(w in norm_ins(text) for w in WATCH_STEMS)
         if is_insult(text) or is_mock(text) or loose_ins:
             uid_i = (msg.get("from") or {}).get("id") or 0
             if insult_once(chat_id, uid_i):
@@ -10360,6 +10544,7 @@ def main():
     tg.db = db
     assistant = Assistant(env, db, tg)
 
+    seed_owner_ids(assistant)
     me = tg.call("getMe", {})
     if not me.get("ok"):
         print("التوكن مش شغال: %s" % me.get("description"))
