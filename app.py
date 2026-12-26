@@ -3770,6 +3770,9 @@ def note_send_failure(chat_id, data):
         pass
 
 
+_PLACEHOLDERS = {}  # (chat_id, message_id) للرسايل المؤقتة اللي هتتحول لرد
+
+
 class Telegram:
     def __init__(self, token):
         self.token = token
@@ -3843,7 +3846,14 @@ class Telegram:
             params.pop("parse_mode", None)
             r = self.call("sendMessage", params)
         if r.get("ok"):
-            self.log_own(chat_id, text)
+            mid = (r.get("result") or {}).get("message_id")
+            if (text or "").strip() in ("…", "..."):
+                try:
+                    _PLACEHOLDERS[(int(chat_id), int(mid))] = True
+                except Exception:
+                    pass
+            else:
+                self.log_own(chat_id, text)
         return (r.get("result") or {}).get("message_id") if r.get("ok") else None
 
     def log_own(self, chat_id, text):
@@ -3853,7 +3863,7 @@ class Telegram:
             if db is None or int(chat_id) >= 0:
                 return
             body = " ".join((text or "").split())
-            if not body:
+            if not body or body in ("…", "...", "… لحظة"):
                 return
             try:
                 last = db.glog_last_user(int(chat_id))
@@ -3882,6 +3892,12 @@ class Telegram:
             if "not modified" in desc:
                 return True
             print("EDITFAIL %s" % desc[:160], flush=True)
+        else:
+            try:
+                if _PLACEHOLDERS.pop((int(chat_id), int(message_id)), None):
+                    self.log_own(chat_id, text)
+            except Exception:
+                pass
         return bool(r.get("ok"))
 
     def send_audio(self, chat_id, path, title="", performer="", duration=0, caption=""):
@@ -3981,7 +3997,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "pollfix-1"
+BUILD = "memlog-1"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -5915,6 +5931,8 @@ def group_digest(assistant, chat_id, limit=50, budget=2200):
         who = "حموكشة" if r.get("is_bot") else ((r.get("name") or "").strip() or "حد")
         rep = (" ↳رد على %s" % r["reply_name"]) if r.get("reply_name") else ""
         body = " ".join((r.get("text") or "").split())
+        if r.get("is_bot") and body in ("…", "...", ""):
+            continue
         lines.append("%s%s: %s" % (who, rep, body[:110]))
     out, total = [], 0
     for ln in reversed(lines):
