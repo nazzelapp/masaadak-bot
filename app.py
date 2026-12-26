@@ -452,7 +452,7 @@ class Store:
 
     def restore_from_turso(self):
         """لو الملف المحلي فاضي (بعد كل deploy) بنجيب اللي محفوظ على Turso."""
-        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "queue", "game_scores", "game_settings", "group_notes", "person_notes", "group_log"]  # الطابور مش بيتنقل: ردود قديمة
+        tables = ["settings", "chats", "facts", "messages", "reminders", "web_convs", "game_scores", "game_settings", "group_notes", "person_notes", "group_log"]  # الطابور مش بيتنقل: ردود قديمة
         for table in tables:
             try:
                 local = self.db._conn.execute("SELECT count(*) c FROM %s" % table).fetchone()["c"]
@@ -4008,7 +4008,7 @@ def split_text(text, limit=3800):
 
 
 
-BUILD = "safe-1"
+BUILD = "safe-2"
 
 # ---- سياق الرسالة الحالية: في الجروبات بنرد على نفس الرسالة وباسم صاحبها
 TURN = {}
@@ -8448,6 +8448,9 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         fail = qs.get("fail", ["0"])[0] == "1"
                         ids = owner_ids(assistant)
                         owner_uid = ids[0] if ids else int(assistant.owner_id or 0)
+                        other = qs.get("who", ["owner"])[0] == "other"
+                        if other:
+                            owner_uid = 8608527342
                         assistant.db.set_setting("ownercalm:%s" % cid, "[]")
 
                         class _Cap3:
@@ -8476,12 +8479,13 @@ def start_health_server(db, me, assistant_handle, assistant=None):
                         def _run(txt, i):
                             cap = _Cap3()
                             m = {"message_id": 900 + i, "chat": {"id": cid, "type": "supergroup"},
-                                 "from": {"id": owner_uid, "first_name": "بِحيري", "username": "l_I_U_I_l"},
+                                 "from": {"id": owner_uid, "first_name": ("أحمد" if other else "بِحيري"),
+                                          "username": ("someone" if other else "l_I_U_I_l")},
                                  "text": txt}
                             assistant.scope_mem = -abs(int(owner_uid))
                             assistant.scope_chat = cid
                             assistant.scope_uid = owner_uid
-                            assistant.scope_name = "بِحيري"
+                            assistant.scope_name = ("أحمد" if other else "بِحيري")
                             assistant.scope_reply = None
                             assistant.scope_owner = False
                             assistant._addressed = True
