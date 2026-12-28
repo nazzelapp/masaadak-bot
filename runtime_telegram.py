@@ -3353,6 +3353,8 @@ def check_config(env):
 
 
 def main():
+    print("POLL-ENV RENDER=%s SERVICE=%s CWD=%s" % (
+        os.environ.get("RENDER") or "", os.environ.get("RENDER_SERVICE_ID") or "", os.getcwd()), flush=True)
     verify_owner_routing()
     env = load_env()
     problems = check_config(env)
