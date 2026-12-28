@@ -4490,10 +4490,22 @@ import os
 import re
 import tempfile
 
-FONT_URLS = (
-    ("Amiri-Regular.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf"),
-    ("Amiri-Bold.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf"),
+FONT_BASE = "https://github.com/google/fonts/raw/main/ofl/ibmplexsansarabic/"
+FONT_FILES = (
+    ("IBMPlexSansArabic-Regular.ttf", FONT_BASE + "IBMPlexSansArabic-Regular.ttf"),
+    ("IBMPlexSansArabic-Bold.ttf", FONT_BASE + "IBMPlexSansArabic-Bold.ttf"),
 )
+
+ACCENT = (18, 64, 90)
+ACCENT_SOFT = (232, 240, 244)
+RULE = (206, 216, 222)
+INK = (17, 17, 17)
+MUTED = (110, 120, 126)
+
+BODY = 13.5
+LEAD = BODY * 0.62
+HEAD = 15.5
+LM = 18.0
 
 
 def font_dir():
@@ -4506,28 +4518,26 @@ def font_dir():
 
 
 def ensure_fonts():
-    """بينزّل خط عربي مرة واحدة ويحفظه. بيرجع (regular, bold) أو (None, None)."""
     d = font_dir()
-    out = []
-    for name, url in FONT_URLS:
+    out = {}
+    for name, url in FONT_FILES:
         path = os.path.join(d, name)
-        if os.path.exists(path) and os.path.getsize(path) > 50000:
-            out.append(path)
-            continue
-        try:
-            import urllib.request
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = r.read()
-            if len(data) < 50000:
-                out.append(None)
+        if not (os.path.exists(path) and os.path.getsize(path) > 50000):
+            try:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = r.read()
+                if len(data) < 50000:
+                    out[name] = None
+                    continue
+                with open(path, "wb") as f:
+                    f.write(data)
+            except Exception:
+                out[name] = None
                 continue
-            with open(path, "wb") as f:
-                f.write(data)
-            out.append(path)
-        except Exception:
-            out.append(None)
-    return out[0], out[1]
+        out[name] = path
+    return out
 
 
 def shape_ar(line):
@@ -4540,8 +4550,33 @@ def shape_ar(line):
         return line
 
 
+def wrap_ar(pdf, text, width, style="", size=BODY):
+    """تقسيم بالكلمات قبل التشكيل، عشان ترتيب السطور يفضل منطقي مع RTL."""
+    pdf.set_font("ar", style, size)
+    words = (text or "").split()
+    lines, cur = [], ""
+    for w in words:
+        cand = (cur + " " + w).strip()
+        if not cur or pdf.get_string_width(shape_ar(cand)) <= width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def draw_ar(pdf, text, width, height, style="", size=BODY, align="R", x=None):
+    x0 = pdf.l_margin if x is None else x
+    for line in wrap_ar(pdf, text, width, style, size):
+        pdf.set_font("ar", style, size)
+        pdf.set_x(x0)
+        pdf.cell(width, height, shape_ar(line), align=align, new_x="LEFT", new_y="NEXT")
+        pdf.set_x(x0)
+
+
 def split_blocks(transcript):
-    """يقسم النص لفقرات: عناوين الأجزاء + فقرات منطقية."""
     out = []
     for raw in (transcript or "").split("\n"):
         line = raw.strip()
@@ -4551,55 +4586,92 @@ def split_blocks(transcript):
         if m:
             out.append(("h", "الجزء %s" % m.group(1)))
             continue
+        if line.startswith("تعريف") or line.startswith("ملاحظة") or line.startswith("[مش واضح]"):
+            out.append(("box", line))
+            continue
         out.append(("p", line))
     return out
 
 
 def export_pdf(title, meta, transcript, path=None):
     from fpdf import FPDF
-    reg, bold = ensure_fonts()
+    fonts = ensure_fonts()
+    reg = fonts.get("IBMPlexSansArabic-Regular.ttf")
+    bold = fonts.get("IBMPlexSansArabic-Bold.ttf") or reg
     if not reg:
         raise RuntimeError("الخط العربي مش موجود")
 
     class LecPDF(FPDF):
         def footer(self):
-            self.set_y(-14)
-            self.set_font("amiri", "", 9)
-            self.set_text_color(120, 120, 120)
-            self.cell(0, 6, shape_ar("%s — صفحة %d" % (title[:40], self.page_no())), align="R")
+            self.set_y(-16)
+            self.set_draw_color(*RULE)
+            self.set_line_width(0.3)
+            self.line(LM, self.get_y(), self.w - LM, self.get_y())
+            self.set_y(self.get_y() + 2.5)
+            self.set_font("ar", "", 9)
+            self.set_text_color(*MUTED)
+            self.set_x(LM)
+            self.cell(90, 6, shape_ar((title or "")[:48]), align="L")
+            self.cell(0, 6, shape_ar("صفحة %d" % self.page_no()), align="R")
 
     pdf = LecPDF(format="A4")
-    pdf.set_margins(18, 16, 18)
-    pdf.set_auto_page_break(True, margin=18)
-    pdf.add_font("amiri", "", reg)
+    pdf.set_auto_page_break(True, margin=24)
+    pdf.set_margins(LM, 18, LM)
+    pdf.add_font("ar", "", reg)
     if bold:
-        pdf.add_font("amiri", "B", bold)
+        pdf.add_font("ar", "B", bold)
+
+    def heading_bar(text):
+        pdf.ln(3.5)
+        y = pdf.get_y()
+        h = 11
+        pdf.set_fill_color(*ACCENT_SOFT)
+        pdf.rect(LM, y, pdf.w - 2 * LM, h, style="F")
+        pdf.set_fill_color(*ACCENT)
+        pdf.rect(pdf.w - LM - 1.6, y, 1.6, h, style="F")
+        pdf.set_xy(LM + 3, y + 2.2)
+        pdf.set_text_color(*ACCENT)
+        draw_ar(pdf, text, pdf.w - 2 * LM - 10, 7, "B" if bold else "", HEAD, x=LM + 3)
+        pdf.set_text_color(*INK)
+        pdf.set_y(y + h + 4)
+
+    def box(text):
+        pdf.ln(1.5)
+        lines = wrap_ar(pdf, text, pdf.w - 2 * LM - 11, "", BODY - 0.5)
+        h = max(10.0, len(lines) * LEAD + 5.5)
+        y = pdf.get_y()
+        pdf.set_fill_color(*ACCENT_SOFT)
+        pdf.rect(LM, y, pdf.w - 2 * LM, h, style="F")
+        pdf.set_fill_color(*ACCENT)
+        pdf.rect(pdf.w - LM - 1.4, y, 1.4, h, style="F")
+        pdf.set_xy(LM + 5, y + 2.8)
+        draw_ar(pdf, text, pdf.w - 2 * LM - 13, LEAD, "", BODY - 0.5, x=LM + 5)
+        pdf.set_text_color(*INK)
+        pdf.set_y(y + h + 3)
+
     pdf.add_page()
-    pdf.set_font("amiri", "B" if bold else "", 20)
-    pdf.set_text_color(0, 0, 0)
-    pdf.set_x(pdf.l_margin)
-    pdf.multi_cell(0, 11, shape_ar(title or "محاضرة"), align="R")
-    pdf.ln(2)
-    pdf.set_font("amiri", "", 10)
-    pdf.set_text_color(90, 90, 90)
-    pdf.set_x(pdf.l_margin)
-    pdf.multi_cell(0, 6, shape_ar(meta or ""), align="R")
-    pdf.set_text_color(0, 0, 0)
-    pdf.ln(3)
-    pdf.set_draw_color(200, 200, 200)
-    pdf.line(18, pdf.get_y(), 192, pdf.get_y())
-    pdf.ln(5)
+    band_h = 30
+    pdf.set_fill_color(*ACCENT)
+    pdf.rect(0, 0, pdf.w, band_h, style="F")
+    pdf.set_xy(LM, 7)
+    pdf.set_text_color(255, 255, 255)
+    draw_ar(pdf, title or "محاضرة", pdf.w - 2 * LM, 11, "B" if bold else "", 21)
+    pdf.set_xy(LM, 20)
+    pdf.set_text_color(226, 236, 242)
+    draw_ar(pdf, meta or "", pdf.w - 2 * LM, 6, "", 10)
+    pdf.set_text_color(*INK)
+    pdf.set_y(band_h + 9)
+
     for kind, text in split_blocks(transcript):
         if kind == "h":
-            pdf.ln(2)
-            pdf.set_font("amiri", "B" if bold else "", 14)
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(0, 8, shape_ar(text), align="R")
-            pdf.set_font("amiri", "", 12)
+            heading_bar(text)
+        elif kind == "box":
+            box(text)
         else:
-            pdf.set_font("amiri", "", 12)
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(0, 7.5, shape_ar(text), align="R")
+            pdf.set_text_color(*INK)
+            draw_ar(pdf, text, pdf.w - 2 * LM, LEAD, "", BODY)
+            pdf.ln(1.4)
+
     path = path or tempfile.mktemp(suffix=".pdf", prefix="lecture-")
     pdf.output(path)
     return path
@@ -4607,7 +4679,7 @@ def export_pdf(title, meta, transcript, path=None):
 
 def export_docx(title, meta, transcript, path=None):
     from docx import Document
-    from docx.shared import Pt, Cm
+    from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
@@ -4617,28 +4689,32 @@ def export_docx(title, meta, transcript, path=None):
     sec.left_margin = sec.right_margin = Cm(2)
     style = doc.styles["Normal"]
     style.font.name = "Arial"
-    style.font.size = Pt(12)
+    style.font.size = Pt(14)
     style.element.rPr.rFonts.set(qn("w:cs"), "Arial")
 
     def rtl(p):
         pPr = p._p.get_or_add_pPr()
-        bidi = OxmlElement("w:bidi")
-        pPr.append(bidi)
+        pPr.append(OxmlElement("w:bidi"))
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         return p
 
     h = rtl(doc.add_paragraph())
     run = h.add_run(title or "محاضرة")
     run.bold = True
-    run.font.size = Pt(18)
+    run.font.size = Pt(20)
+    run.font.color.rgb = RGBColor(0x12, 0x40, 0x5A)
     m = rtl(doc.add_paragraph())
     mr = m.add_run(meta or "")
-    mr.font.size = Pt(9)
+    mr.font.size = Pt(10)
+    mr.font.color.rgb = RGBColor(0x6E, 0x78, 0x7E)
     for kind, text in split_blocks(transcript):
         p = rtl(doc.add_paragraph())
         r = p.add_run(text)
         if kind == "h":
             r.bold = True
+            r.font.size = Pt(15)
+            r.font.color.rgb = RGBColor(0x12, 0x40, 0x5A)
+        elif kind == "box":
             r.font.size = Pt(13)
     path = path or tempfile.mktemp(suffix=".docx", prefix="lecture-")
     doc.save(path)
