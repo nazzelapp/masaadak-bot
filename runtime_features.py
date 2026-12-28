@@ -2431,12 +2431,16 @@ def _multipart(fields, files):
     return out, "multipart/form-data; boundary=" + boundary
 
 
-def groq_transcribe(key, data, fname="audio.ogg", mime="audio/ogg"):
-    """Whisper على Groq — بياخد ogg/mp3/m4a ويرجع النص."""
+def groq_transcribe(key, data, fname="audio.ogg", mime="audio/ogg", model=""):
+    """Whisper على Groq — بياخد ogg/mp3/m4a ويرجع النص.
+
+    المحاضرات بتستخدم whisper-large-v3 الكامل لأنه أدق بكتير في المصري،
+    والفويس القصير بيفضل على turbo لأنه أسرع.
+    """
     if not key:
         return ""
     body, ctype = _multipart(
-        {"model": "whisper-large-v3-turbo", "language": "ar", "response_format": "json", "temperature": "0"},
+        {"model": model or "whisper-large-v3-turbo", "language": "ar", "response_format": "json", "temperature": "0"},
         {"file": (fname, data, mime)},
     )
     _, raw, _ = net.post("api.groq.com", "/openai/v1/audio/transcriptions", body,
@@ -4404,7 +4408,7 @@ def lecture_looks_like_speech(assistant, transcript):
     بيسأل الموديل سؤال واحد وبيرجع False عند أي فشل — ممنوع يمنع محاضرة حقيقية بالغلط.
     """
     t = (transcript or "").strip()
-    if len(t) < 200:
+    if len(t) < 120:
         return False
     low = t.lower()
     for marker in ("[موسيقى", "موسيقى]", "♪", "[music", "(music", "[applause"):
@@ -4476,7 +4480,7 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
         except Exception:
             pass
         try:
-            t = groq_transcribe(key, blob, fname=nm, mime=mime)
+            t = groq_transcribe(key, blob, fname=nm, mime=mime, model="whisper-large-v3")
         except Exception as e:
             print("LEC-STT-FAIL part=%d %s" % (i, str(e)[:140]), flush=True)
             failed.append(i + 1)
@@ -4492,7 +4496,7 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
     lid = "%x" % (int(time.time()) & 0xFFFFFF)
     rec = {
         "id": lid,
-        "title": (name or "محاضرة").rsplit(".", 1)[0][:60],
+        "title": (name or ("محاضرة " + time.strftime("%d-%m"))).rsplit(".", 1)[0][:60],
         "when": time.strftime("%Y-%m-%d %H:%M", time.localtime()),
         "minutes": max(1, int((dur or total * LEC_CHUNK_SEC) / 60)),
         "parts": total,
