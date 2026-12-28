@@ -397,7 +397,7 @@ def stream_answer(tg, assistant, chat_id, text, mid=None, requeue=False, typing=
     if not requeue:
         assistant.db.add_message(mem, "user", text)
         _touch_conv(assistant, chat_id, text)
-    messages = assistant.hist(mem, 10)
+    messages = assistant.hist(mem, 14)
     system = assistant.system_prompt(mem, text)
     if is_serious(text):
         system += "\n\nالرسالة دي جد أو حد متضايق: رد مساعد مباشر ومحدد، بدون هزار وبدون إيموجي، واسأله سؤال واحد لو محتاج تفصيل."
@@ -835,7 +835,12 @@ ADMIN_COMMANDS = [("admin", "لوحة المسؤول"), ("gmem", "ذاكرة ا�
 
 def routed_commands():
     """الأوامر اللي ليها راوت فعلي في دالة command (و/del ليها راوت في مسار النص)."""
-    src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    src = globals().get("_bundle_source") or ""
+    if not src:
+        try:
+            src = open(os.path.abspath(__file__), encoding="utf-8").read()
+        except Exception:
+            src = ""
     body = src.split("\n    def command(self, chat_id, text):", 1)[-1]
     body = body.split("\n    def ", 1)[0]
     found = set(x.lstrip("/") for x in _re.findall(r'"(/[a-zA-Z]+)"', body))
@@ -1600,8 +1605,16 @@ def bring_intent(text):
     joined = " ".join(core)
     if any(w in ("فيديو", "فديو", "صوره", "صورة", "صور", "ملف", "اغنيه", "أغنية", "مقطع") for w in core):
         return ("search", joined)
+    if any(w in ("ابحث", "بحث", "دور", "دورلي") for w in core):
+        return ("search", joined)
     if _surah(joined) and len(core) <= 3:
         return ("quran", joined)
+    strong = {"هات", "هاتلي", "هاتلى", "جيب", "جيبلي", "ابعت", "افتح", "نزل", "نزله", "نزللي",
+              "حمل", "حملي", "حملى", "وريني", "اعرض", "اسمع", "سمعني", "هاتي"}
+    if not any(w in strong for w in parts[:2]):
+        return None
+    if any(w in ("اعرف", "افهم", "اشرح", "اشرحلي", "يعني", "ازاي", "ليه", "ايه", "مين") for w in core):
+        return None
     return ("search", joined)
 
 
@@ -3317,3 +3330,152 @@ def media_keyboard(heights):
 
 
 # ---------------------------------------------------------------- المساعد
+
+# ---------------------------------------------------------------- ملفات المستخدم
+DOC_MAX = 4 * 1024 * 1024
+DOC_TEXT_EXT = (".txt", ".md", ".csv", ".json", ".py", ".log", ".srt", ".html", ".htm", ".xml",
+                ".yml", ".yaml", ".ini", ".tsv", ".rtf")
+
+
+def pdf_text(body):
+    """محاولة أخيرة لاستخراج نص من PDF بمكتبة بايثون القياسية (بتنجح في PDFs البسيطة بس)."""
+    import zlib
+    out = []
+    for m in _re.finditer(rb"stream\r?\n(.*?)endstream", body or b"", _re.S):
+        raw = m.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except Exception:
+            continue
+        for t in _re.finditer(rb"\((?:[^()\\]|\\.)*\)", raw):
+            s = t.group(0)[1:-1]
+            s = s.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")
+            try:
+                out.append(s.decode("utf-8", "ignore"))
+            except Exception:
+                pass
+        out.append(" ")
+    return " ".join("".join(out).split())
+
+
+def doc_kind(name, mime):
+    low = (name or "").lower()
+    mime = (mime or "").lower()
+    if low.endswith(DOC_TEXT_EXT) or mime.startswith("text/"):
+        return "text"
+    if low.endswith(".pdf") or mime == "application/pdf":
+        return "pdf"
+    return ""
+
+
+def handle_document(tg, assistant, chat_id, msg, caption=""):
+    """ملف من المستخدم: نص بنقراه، PDF بنبعته للموديل اللي عنده رؤية، والباقي بنقول مش مدعوم."""
+    doc = (msg or {}).get("document") or {}
+    fid = doc.get("file_id")
+    if not fid:
+        return False
+    name = doc.get("file_name") or ""
+    mime = doc.get("mime_type") or ""
+    size = doc.get("file_size") or 0
+    kind = doc_kind(name, mime)
+    if not kind:
+        tg.send(chat_id, "الملف ده مش من الأنواع اللي بقدر أقراها 🙏 ابعتلي PDF أو نص أو صورة.")
+        return True
+    if size and size > DOC_MAX:
+        tg.send(chat_id, "الملف كبير أوي عليّا 🙏 ابعتلي نسخة أقل من ٤ ميجا.")
+        return True
+    mid = tg.send_get_id(chat_id, "… بقرا الملف")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للملف، ابعته تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=90)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل الملف فشل، جرّب تاني.")
+        return True
+    mem = assistant.mem_for(chat_id)
+    ask = (caption or "").strip() or "لخص الملف ده في نقاط قصيرة ومفيدة."
+    assistant.db.add_message(mem, "user", "[ملف] " + (name or "") + " " + (caption or ""))
+    answer = ""
+    if kind == "text":
+        text = (body or b"").decode("utf-8", "ignore")[:60000]
+        print("DOC chat=%s kind=text name=%s text=%d" % (chat_id, name[:40], len(text)), flush=True)
+        if text.strip():
+            system = assistant.system_prompt(mem, ask) + (
+                "\n\nالمستخدم باعت ملف اسمه «" + (name or "ملف") + "». النص اللي تحت هو محتواه. "
+                "جاوب على طلبه منه، ولو مفيش طلب لخصه في نقاط. متخترعش حاجة مش في النص.")
+            try:
+                answer = assistant.model.reply(
+                    system, [{"role": "user", "content": ask + "\n\n--- نص الملف ---\n" + text[:12000]}])
+            except Exception:
+                traceback.print_exc()
+            try:
+                assistant.db.set_setting("doc:%s" % chat_id, text[:20000])
+            except Exception:
+                pass
+    if not answer and kind == "pdf":
+        b64 = base64.b64encode(body or b"").decode()
+        print("DOC chat=%s kind=pdf name=%s bytes=%d" % (chat_id, name[:40], len(body or b"")), flush=True)
+        try:
+            answer = assistant.model.vision(
+                assistant.system_prompt(mem, ask), [],
+                b64, "application/pdf",
+                ask + "\n(ده ملف PDF اسمه " + (name or "ملف") + " — اقراه وجاوب من محتواه.)")
+            print("DOC-VISION chat=%s ok=1" % chat_id, flush=True)
+        except Exception as e:
+            print("DOC-VISION-FAIL chat=%s err=%s" % (chat_id, str(e)[:120]), flush=True)
+            answer = ""
+        if not answer:
+            text = pdf_text(body)[:60000]
+            if len(text) > 200:
+                try:
+                    answer = assistant.model.reply(
+                        assistant.system_prompt(mem, ask),
+                        [{"role": "user", "content": ask + "\n\n--- نص الملف ---\n" + text[:12000]}])
+                except Exception:
+                    answer = ""
+            if not text.strip():
+                tg.edit(chat_id, mid, "الملف وصل بس مش قادر أطلع منه نص. لو تقدر ابعته صورة أو تكتب السؤال.")
+                return True
+    answer = brain.strip_json_block(answer or "").strip()
+    if not answer:
+        tg.edit(chat_id, mid, "الملف اتقرا بس مش قادر ألخصه دلوقتي، جرّب تسألني عنه تاني.")
+        return True
+    if kind != "text":
+        try:
+            assistant.db.set_setting("doc:%s" % chat_id, answer[:20000])
+        except Exception:
+            pass
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.edit(chat_id, mid, md_to_html(answer), html=True, keyboard=answer_keyboard())
+    return True
+
+
+def ask_about_doc(tg, assistant, chat_id, text):
+    """سؤال عن الملف اللي اتبعت قبل كده."""
+    try:
+        doc = assistant.db.get_setting("doc:%s" % chat_id) or ""
+    except Exception:
+        return False
+    if not doc:
+        return False
+    low = (text or "")
+    if not any(w in low for w in ("الملف", "اللي بعته", "الpdf", "pdf", "الفايل", "الورق")):
+        return False
+    mem = assistant.mem_for(chat_id)
+    system = assistant.system_prompt(mem, text) + (
+        "\n\nده اللي عندي عن الملف اللي المستخدم بعته قبل كده. جاوب منه بس:\n" + doc[:12000])
+    try:
+        answer = assistant.model.reply(system, [{"role": "user", "content": text}])
+    except Exception:
+        return False
+    answer = brain.strip_json_block(answer or "").strip()
+    if not answer:
+        return False
+    assistant.db.add_message(mem, "assistant", answer)
+    tg.send(chat_id, md_to_html(turn_answer(chat_id, answer, True)), html=True)
+    print("DOC-ASK chat=%s len=%d" % (chat_id, len(answer)), flush=True)
+    return True

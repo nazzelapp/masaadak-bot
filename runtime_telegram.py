@@ -65,6 +65,10 @@ class Assistant:
                      "ردّ عليه بشكل عادي في نفس التركة واسأله سؤال واحد بسيط.")
             if is_real_question(text):
                 base += "\n\nده سؤال حقيقي: جاوب بدقة وبمثال عملي في سطرين أو تلاتة، ولو مش متأكد من رقم قول كده."
+            base += ("\n\nقواعد جودة: جاوب على السؤال نفسه في أول سطر قبل أي تفصيل. متعيدش صياغة سؤاله. "
+                     "لو السؤال فيه أكتر من حاجة، غطيهم كلهم. استخدم اللي اتقال قبل كده في المحادثة بدل ما تسأل تاني "
+                     "عن حاجة قالها. متبدأش ردك بنفس الجملة اللي بدأت بيها الرد اللي قبله. "
+                     "لو المعلومة مش متأكد منها قول إنك مش متأكد، ومتألّفش رقم ولا اسم.")
             base += "\n\nممنوع LaTeX أو $ أو ** في الرد — اكتب المعادلات برموز بسيطة زي: مساحة الدايرة = π × نق²."
         return base
 
@@ -107,9 +111,66 @@ class Assistant:
             except Exception:
                 return "الرقم مش صحيح."
             return "اتمسحت." if n else "مفيش معلومة بالرقم ده."
+        if name == "translate":
+            body = str(args.get("text", "") or "").strip()
+            dest = str(args.get("to", "") or "").strip() or "العربية"
+            if not body:
+                return "مفيش نص أترجمه."
+            body = body[:3000]
+            try:
+                out = self.model.reply(
+                    "انت مترجم محترف. ترجم النص اللي جاي لـ" + dest + ". "
+                    "اكتب الترجمة بس من غير شرح ولا مقدمات ولا علامات اقتباس، وحافظ على النبرة والمعنى.",
+                    [{"role": "user", "content": body}])
+            except Exception:
+                return "الترجمة مش متاحة دلوقتي، جرّب تاني."
+            out = brain.strip_json_block(out or "").strip()
+            print("TRANSLATE chars=%d dest=%s" % (len(body), dest[:20]), flush=True)
+            return out or "الترجمة مش متاحة دلوقتي، جرّب تاني."
+        if name == "save_note":
+            body = str(args.get("text", "") or "").strip()
+            if not body:
+                return "مفيش ملاحظة تتحفظ."
+            rows = self.notes_load(chat_id)
+            rows.append(body[:500])
+            rows = rows[-50:]
+            self.notes_save(chat_id, rows)
+            return "اتحفظت في الملاحظات، بقت %d." % len(rows)
+        if name == "list_notes":
+            rows = self.notes_load(chat_id)
+            if not rows:
+                return "دفتر الملاحظات فاضي."
+            return "\n".join("%d) %s" % (i + 1, t) for i, t in enumerate(rows))
+        if name == "delete_note":
+            rows = self.notes_load(chat_id)
+            try:
+                idx = int(args.get("id"))
+            except Exception:
+                return "الرقم مش صحيح."
+            if idx < 1 or idx > len(rows):
+                return "مفيش ملاحظة بالرقم ده."
+            gone = rows.pop(idx - 1)
+            self.notes_save(chat_id, rows)
+            return "اتمسحت: " + gone[:80]
         return "أداة غير معروفة: " + str(name)
 
     # ---- المحادثات ----
+    def notes_key(self, chat_id):
+        return "notes:%s" % self.conv_base(chat_id)
+
+    def notes_load(self, chat_id):
+        try:
+            rows = json.loads(self.db.get_setting(self.notes_key(chat_id)) or "[]")
+            return [str(x) for x in rows if str(x).strip()]
+        except Exception:
+            return []
+
+    def notes_save(self, chat_id, rows):
+        try:
+            self.db.set_setting(self.notes_key(chat_id), json.dumps(list(rows)[-50:], ensure_ascii=False))
+        except Exception:
+            traceback.print_exc()
+
     def conv_base(self, chat_id):
         return getattr(self, "scope_mem", None) or chat_id
 
@@ -174,7 +235,7 @@ class Assistant:
             print("FASTPATH kind=clock", flush=True)
             return answer
         self.db.add_message(mem, "user", text)
-        messages = self.hist(mem, 10)
+        messages = self.hist(mem, 14)
         system = self.system_prompt(mem, text)
         answer = ""
         for _ in range(3):
@@ -286,6 +347,27 @@ class Assistant:
             return None
         if cmd == "/del":
             return "ردّ على الرسالة اللي عايز تمسحها واكتب /del."
+        if cmd in ("/enable", "/تفعيل"):
+            if int(chat_id) >= 0:
+                return "الأمر ده للجروبات. ضيفني في الجروب واكتب /enable هناك."
+            uid = getattr(self, "scope_uid", 0) or 0
+            allowed = (uid in owner_ids(self)) or is_admin(self, chat_id, uid)
+            if not allowed:
+                return "الأمر ده لصاحب البوت أو مسؤول الجروب بس."
+            self.db.set_setting("gopt:%s" % int(chat_id), "1")
+            print("GROUP-ENABLE chat=%s by=%s" % (chat_id, uid), flush=True)
+            return "تمام، فعّلتني في الجروب ده 🦅 ناديني باسمي أو رد على رسالتي وأنا أرد. ومش هتكلم غير لما حد يطلبني."
+        if cmd in ("/disable", "/ايقاف", "/إيقاف"):
+            if int(chat_id) >= 0:
+                return "الأمر ده للجروبات بس."
+            uid = getattr(self, "scope_uid", 0) or 0
+            if not ((uid in owner_ids(self)) or is_admin(self, chat_id, uid)):
+                return "الأمر ده لصاحب البوت أو مسؤول الجروب بس."
+            self.db.set_setting("gopt:%s" % int(chat_id), "0")
+            print("GROUP-DISABLE chat=%s by=%s" % (chat_id, uid), flush=True)
+            return "ماشي، سكتّ نفسي في الجروب ده. لو احتجتني اكتب /enable."
+        if cmd == "/notes":
+            return self.run_tool(chat_id, "list_notes", {})
         if cmd == "/download":
             return _DOWNLOAD_DECLINE
         if cmd == "/quran":
@@ -1545,7 +1627,8 @@ def learning_loop(assistant, db, tg):
         time.sleep(300)
 
 
-TOOL_HINTS = ("نزّل", "نزل", "حمّل", "حمل", "ابحث", "دور", "فكرني", "تذكير", "http://", "https://", "search", "download", "remind")
+TOOL_HINTS = ("نزّل", "نزل", "حمّل", "حمل", "ابحث", "دور", "فكرني", "تذكير", "http://", "https://", "search", "download", "remind",
+              "ترجم", "translate", "ملاحظة", "ملاحظات", "notes")
 
 
 def looks_like_tool(text):
@@ -1554,6 +1637,45 @@ def looks_like_tool(text):
 
 
 NAME_FORMS = ("حموكشه", "حموكشا", "حموكش", "hamoksha", "hamouksha", "hamoksha_ai", "hamouksha_ai")
+
+
+# ---------------------------------------------------------------- الجروبات
+GROUP_TOGGLES = ("/enable", "/disable", "/تفعيل", "/ايقاف", "/إيقاف")
+
+
+def group_enabled(assistant, chat_id):
+    """الجروب بيتكلم فيه بس بعد ما صاحبه أو مسؤول الجروب يفعّله بأمر /enable."""
+    try:
+        return assistant.db.get_setting("gopt:%s" % int(chat_id)) == "1"
+    except Exception:
+        return False
+
+
+def group_toggle_cmd(text):
+    t = (text or "").strip().lower()
+    if not t.startswith("/"):
+        return ""
+    return t.split()[0].split("@")[0]
+
+
+GROUP_QUOTA = {}
+
+
+def group_quota(chat_id, uid, per_user=5, per_group=15, window=60):
+    """سقف بسيط: ميعرفش يخلي البوت يرد ٢٠ مرة في الدقيقة في نفس الجروب."""
+    try:
+        now = time.time()
+        key = (int(chat_id), int(uid or 0))
+        mine = [t for t in GROUP_QUOTA.get(key, []) if now - t < window]
+        every = [t for k, v in GROUP_QUOTA.items() if k[0] == int(chat_id) for t in v if now - t < window]
+        if len(mine) >= per_user or len(every) >= per_group:
+            GROUP_QUOTA[key] = mine
+            return False
+        mine.append(now)
+        GROUP_QUOTA[key] = mine
+        return True
+    except Exception:
+        return True
 
 
 def _norm_name(t):
@@ -2867,6 +2989,12 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         return
     record_group_msg(assistant, chat_id, msg, text)
     print("MSG chat=%s: %s" % (chat_id, text[:120]), flush=True)
+    if int(chat_id) < 0 and not group_enabled(assistant, chat_id):
+        if group_toggle_cmd(text) in GROUP_TOGGLES:
+            pass  # الأمر نفسه لازم يوصل للمعالجة عشان يتنفذ
+        else:
+            print("GROUP-OFF chat=%s" % chat_id, flush=True)
+            return
     # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
@@ -2936,6 +3064,12 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                      or is_mock(text))
         assistant._addressed = bool(addressed) or int(chat_id) > 0
         uid_i = (msg.get("from") or {}).get("id") or 0
+        if int(chat_id) < 0 and not addressed:
+            print("GROUP-NOT-ADDRESSED chat=%s" % chat_id, flush=True)
+            return
+        if int(chat_id) < 0 and not group_quota(chat_id, uid_i):
+            print("GROUP-RATE chat=%s uid=%s" % (chat_id, uid_i), flush=True)
+            return
         _owner = is_owner(assistant, msg)
         assistant._owner_msg = bool(_owner)
         assistant._praise_line = ""
@@ -3284,8 +3418,22 @@ def _handle_human_message(tg, assistant, db, msg):
             traceback.print_exc()
             tg.send(chat_id, "حصل خطأ وأنا بقرا الصورة. جرّب تاني.")
             return
+        if msg.get("document"):
+            try:
+                if handle_document(tg, assistant, chat_id, msg, cap):
+                    return
+            except Exception:
+                traceback.print_exc()
+                tg.send(chat_id, "حصل خطأ وأنا بقرا الملف. جرّب تاني.")
+                return
+        if msg.get("voice") or msg.get("audio") or msg.get("video_note"):
+            try:
+                if handle_audio_summary(tg, assistant, chat_id, msg):
+                    return
+            except Exception:
+                traceback.print_exc()
         if msg.get("document") or msg.get("voice") or msg.get("audio"):
-            tg.send(chat_id, "وصلني الملف 🧩 بس لسه مش بقدر أقرا الملفات — جاي في التحديث اللي بعده.")
+            tg.send(chat_id, "وصلني الملف 🧩 بس النوع ده مش قادر أقراه. ابعتلي PDF أو نص أو صورة.")
         return
     # صاحب البوت: أول حساب يكلمه في الخاص. في الجروبات كل واحد ليه ذاكرته.
     user_id = (msg.get("from") or {}).get("id") or chat_id
