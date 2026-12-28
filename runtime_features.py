@@ -4196,7 +4196,9 @@ LEC_MENU = (
     ("q", "❓ أسئلة متوقعة"),
     ("mcq", "🎯 كويز ١٠"),
     ("cards", "🃏 بطاقات"),
-    ("txt", "⬇️ نص المحاضرة"),
+    ("txt", "⬇️ نص"),
+    ("pdf", "📕 PDF"),
+    ("docx", "📝 Word"),
 )
 
 
@@ -4439,6 +4441,167 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
     return True
 
 
+
+# ---- تصدير PDF / DOCX ----
+import os
+import re
+import tempfile
+
+FONT_URLS = (
+    ("Amiri-Regular.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf"),
+    ("Amiri-Bold.ttf", "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf"),
+)
+
+
+def font_dir():
+    d = os.path.join(tempfile.gettempdir(), "lec-fonts")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def ensure_fonts():
+    """بينزّل خط عربي مرة واحدة ويحفظه. بيرجع (regular, bold) أو (None, None)."""
+    d = font_dir()
+    out = []
+    for name, url in FONT_URLS:
+        path = os.path.join(d, name)
+        if os.path.exists(path) and os.path.getsize(path) > 50000:
+            out.append(path)
+            continue
+        try:
+            import urllib.request
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+            if len(data) < 50000:
+                out.append(None)
+                continue
+            with open(path, "wb") as f:
+                f.write(data)
+            out.append(path)
+        except Exception:
+            out.append(None)
+    return out[0], out[1]
+
+
+def shape_ar(line):
+    """ترتيب الحروف العربية للعرض من الشمال لليمين."""
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(line))
+    except Exception:
+        return line
+
+
+def split_blocks(transcript):
+    """يقسم النص لفقرات: عناوين الأجزاء + فقرات منطقية."""
+    out = []
+    for raw in (transcript or "").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r"^\[\[الجزء (\d+)\]\]$", line)
+        if m:
+            out.append(("h", "الجزء %s" % m.group(1)))
+            continue
+        out.append(("p", line))
+    return out
+
+
+def export_pdf(title, meta, transcript, path=None):
+    from fpdf import FPDF
+    reg, bold = ensure_fonts()
+    if not reg:
+        raise RuntimeError("الخط العربي مش موجود")
+
+    class LecPDF(FPDF):
+        def footer(self):
+            self.set_y(-14)
+            self.set_font("amiri", "", 9)
+            self.set_text_color(120, 120, 120)
+            self.cell(0, 6, shape_ar("%s — صفحة %d" % (title[:40], self.page_no())), align="R")
+
+    pdf = LecPDF(format="A4")
+    pdf.set_margins(18, 16, 18)
+    pdf.set_auto_page_break(True, margin=18)
+    pdf.add_font("amiri", "", reg)
+    if bold:
+        pdf.add_font("amiri", "B", bold)
+    pdf.add_page()
+    pdf.set_font("amiri", "B" if bold else "", 20)
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(0, 11, shape_ar(title or "محاضرة"), align="R")
+    pdf.ln(2)
+    pdf.set_font("amiri", "", 10)
+    pdf.set_text_color(90, 90, 90)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(0, 6, shape_ar(meta or ""), align="R")
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(3)
+    pdf.set_draw_color(200, 200, 200)
+    pdf.line(18, pdf.get_y(), 192, pdf.get_y())
+    pdf.ln(5)
+    for kind, text in split_blocks(transcript):
+        if kind == "h":
+            pdf.ln(2)
+            pdf.set_font("amiri", "B" if bold else "", 14)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(0, 8, shape_ar(text), align="R")
+            pdf.set_font("amiri", "", 12)
+        else:
+            pdf.set_font("amiri", "", 12)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(0, 7.5, shape_ar(text), align="R")
+    path = path or tempfile.mktemp(suffix=".pdf", prefix="lecture-")
+    pdf.output(path)
+    return path
+
+
+def export_docx(title, meta, transcript, path=None):
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    sec = doc.sections[0]
+    sec.left_margin = sec.right_margin = Cm(2)
+    style = doc.styles["Normal"]
+    style.font.name = "Arial"
+    style.font.size = Pt(12)
+    style.element.rPr.rFonts.set(qn("w:cs"), "Arial")
+
+    def rtl(p):
+        pPr = p._p.get_or_add_pPr()
+        bidi = OxmlElement("w:bidi")
+        pPr.append(bidi)
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        return p
+
+    h = rtl(doc.add_paragraph())
+    run = h.add_run(title or "محاضرة")
+    run.bold = True
+    run.font.size = Pt(18)
+    m = rtl(doc.add_paragraph())
+    mr = m.add_run(meta or "")
+    mr.font.size = Pt(9)
+    for kind, text in split_blocks(transcript):
+        p = rtl(doc.add_paragraph())
+        r = p.add_run(text)
+        if kind == "h":
+            r.bold = True
+            r.font.size = Pt(13)
+    path = path or tempfile.mktemp(suffix=".docx", prefix="lecture-")
+    doc.save(path)
+    return path
+
+
 def lecture_callback(tg, assistant, chat_id, data):
     """lec|<id>|<action>"""
     parts = (data or "").split("|")
@@ -4448,6 +4611,40 @@ def lecture_callback(tg, assistant, chat_id, data):
     rec = lecture_load(assistant, chat_id, lid)
     if not rec:
         tg.send(chat_id, "المحاضرة دي مش محفوظة عندي. ابعتها تاني وأنا أظبطها.")
+        return True
+    if act in ("pdf", "docx"):
+        mid = tg.send_get_id(chat_id, "… بجهز الملف")
+        meta = "%s — %d دقيقة — %d جزء" % (rec.get("when") or "", int(rec.get("minutes") or 0), int(rec.get("parts") or 0))
+        path = ""
+        try:
+            if act == "pdf":
+                path = export_pdf(rec.get("title") or "محاضرة", meta, rec.get("transcript") or "")
+            else:
+                path = export_docx(rec.get("title") or "محاضرة", meta, rec.get("transcript") or "")
+        except ImportError:
+            tg.edit(chat_id, mid, "مكتبة التصدير مش متسطبة على السيرفر دلوقتي. النص متاح من زر «نص».")
+            print("LEC-EXPORT-NOLIB act=%s" % act, flush=True)
+            return True
+        except Exception as e:
+            print("LEC-EXPORT-FAIL act=%s %s" % (act, str(e)[:160]), flush=True)
+            tg.edit(chat_id, mid, "التصدير فشل. النص محفوظ — جرّب زر «نص».")
+            return True
+        if not path or not os.path.exists(path):
+            tg.edit(chat_id, mid, "الملف ما اتكوّنش. جرّب تاني.")
+            return True
+        try:
+            size = os.path.getsize(path)
+            tg.send_file(chat_id, path, caption="%s — %s" % (rec.get("title") or "محاضرة", "PDF" if act == "pdf" else "Word"))
+            print("LEC-EXPORT chat=%s act=%s bytes=%d" % (chat_id, act, size), flush=True)
+        finally:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        try:
+            tg.edit(chat_id, mid, "تم ✅ اختار حاجة تانية:", keyboard=lecture_menu_kb(lid))
+        except Exception:
+            pass
         return True
     if act == "txt":
         try:
