@@ -4362,6 +4362,42 @@ def lecture_menu_kb(lid):
     return rows
 
 
+def lecture_bitrate_kbps(size, dur):
+    """معدل البت الحقيقي للملف: بايت*٨/الثواني."""
+    try:
+        if not size or not dur:
+            return 0
+        return int(round(int(size) * 8.0 / int(dur) / 1000.0))
+    except Exception:
+        return 0
+
+
+def lecture_max_minutes(kbps):
+    """أقصى مدة تتحول لملف ٢٠ ميجا بنفس معدل البت."""
+    if not kbps:
+        return 0
+    return int(LEC_MAX_BYTES * 8 / (kbps * 1000) / 60)
+
+
+def lecture_too_big_note(size, dur=0):
+    """رسالة واحدة تقول الحقيقة وتقول يعمل إيه، بدل «كبير أوي» وخلاص."""
+    mb = int(size) // (1024 * 1024)
+    lines = ["التسجيل ده %d ميجا، وتليجرام مش بيسمح للبوت ينزّل أكتر من ٢٠ ميجا — يعني الملف مش هيوصلني كله." % mb]
+    kbps = lecture_bitrate_kbps(size, dur)
+    cap = lecture_max_minutes(kbps) if kbps else 0
+    if kbps:
+        lines.append("معدل البت عندك حوالي %d kbps، وبالجودة دي أقصى مدة أقدر أستقبلها في ملف واحد %d دقيقة." % (kbps, cap))
+    if dur:
+        need = max(2, -(-int(dur) // max(1, cap * 60))) if cap else 2
+        lines.append("المدة اللي في الملف: %d دقيقة، ومحتاج يتقسم على %d جزء على الأقل." % (max(1, int(dur) // 60), need))
+    if kbps and kbps <= 64:
+        lines.append("معدل البت عندك أصلاً واطي (%d kbps)، فالضغط مش هيفيد — قسّمه جزئين وابعتهم ورا بعض، وأنا بعمل لكل جزء محاضرة لوحده." % kbps)
+    else:
+        lines.append("اعمل إيه: من تطبيق التسجيل اختار «تصدير» أو «مشاركة» واضغطه mp3 بجودة ٦٤k — بيصغر لحوالي الربع.")
+        lines.append("ولو لسه أكبر: قسّمه جزئين وابعتهم ورا بعض، وأنا بعمل لكل جزء محاضرة لوحده.")
+    return "\n".join(lines)
+
+
 def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_hint=0):
     """صوت -> نص كامل -> منيو. بيرجع True لو اتعالج."""
     fid = (item or {}).get("file_id")
@@ -4370,9 +4406,8 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
     dur = int((item or {}).get("duration") or dur_hint or 0)
     size = int((item or {}).get("file_size") or 0)
     if size and size > LEC_MAX_BYTES:
-        tg.send(chat_id, "التسجيل %d ميجا، وتليجرام مش بيسمح للبوت ينزّل أكتر من ٢٠ ميجا 🙏 "
-                         "اضغطه (mp3 ٦٤k) أو قسمه جزئين وأنا أكمّل." % (size // (1024 * 1024)))
-        print("LEC-TOOBIG chat=%s bytes=%d" % (chat_id, size), flush=True)
+        tg.send(chat_id, lecture_too_big_note(size, dur))
+        print("LEC-TOOBIG chat=%s bytes=%d dur=%d" % (chat_id, size, dur), flush=True)
         return True
     used = lecture_seconds_used(assistant)
     if dur and used + dur > LEC_DAY_SECONDS:
