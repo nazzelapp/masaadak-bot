@@ -4496,16 +4496,28 @@ FONT_FILES = (
     ("IBMPlexSansArabic-Bold.ttf", FONT_BASE + "IBMPlexSansArabic-Bold.ttf"),
 )
 
-ACCENT = (18, 64, 90)
-ACCENT_SOFT = (232, 240, 244)
-RULE = (206, 216, 222)
+# بالِت مطبوع: ألوان غامقة على أبيض، وكل لون ليه تظليل فاتح
+NAVY = (18, 64, 90)
+TEAL = (15, 118, 110)
+PLUM = (122, 46, 90)
+INDIGO = (59, 62, 143)
+GREEN = (31, 107, 59)
+AMBER = (138, 90, 0)
+GREY = (110, 120, 126)
 INK = (17, 17, 17)
-MUTED = (110, 120, 126)
+RULE = (206, 216, 222)
+
+SECTION_COLOURS = (NAVY, TEAL, PLUM, INDIGO, GREEN)
 
 BODY = 13.5
 LEAD = BODY * 0.62
 HEAD = 15.5
 LM = 18.0
+
+
+def tint(colour, keep=0.12):
+    """تظليل فاتح من نفس اللون، عشان الصفحة تفضل قابلة للطباعة."""
+    return tuple(int(255 - (255 - c) * keep) for c in colour)
 
 
 def font_dir():
@@ -4586,8 +4598,20 @@ def split_blocks(transcript):
         if m:
             out.append(("h", "الجزء %s" % m.group(1)))
             continue
-        if line.startswith("تعريف") or line.startswith("ملاحظة") or line.startswith("[مش واضح]"):
-            out.append(("box", line))
+        if line.startswith("تعريف"):
+            out.append(("def", line))
+            continue
+        if line.startswith("ملاحظة"):
+            out.append(("note", line))
+            continue
+        if line.startswith("[مش واضح]"):
+            out.append(("unclear", line))
+            continue
+        if line.startswith("■"):
+            out.append(("h2", line.lstrip("■ ").strip()))
+            continue
+        if line.startswith("•"):
+            out.append(("bullet", line.lstrip("• ").strip()))
             continue
         out.append(("p", line))
     return out
@@ -4609,9 +4633,10 @@ def export_pdf(title, meta, transcript, path=None):
             self.line(LM, self.get_y(), self.w - LM, self.get_y())
             self.set_y(self.get_y() + 2.5)
             self.set_font("ar", "", 9)
-            self.set_text_color(*MUTED)
+            self.set_text_color(*GREY)
             self.set_x(LM)
             self.cell(90, 6, shape_ar((title or "")[:48]), align="L")
+            self.set_text_color(*NAVY)
             self.cell(0, 6, shape_ar("صفحة %d" % self.page_no()), align="R")
 
     pdf = LecPDF(format="A4")
@@ -4621,56 +4646,88 @@ def export_pdf(title, meta, transcript, path=None):
     if bold:
         pdf.add_font("ar", "B", bold)
 
-    def heading_bar(text):
-        pdf.ln(3.5)
-        y = pdf.get_y()
-        h = 11
-        pdf.set_fill_color(*ACCENT_SOFT)
-        pdf.rect(LM, y, pdf.w - 2 * LM, h, style="F")
-        pdf.set_fill_color(*ACCENT)
-        pdf.rect(pdf.w - LM - 1.6, y, 1.6, h, style="F")
-        pdf.set_xy(LM + 3, y + 2.2)
-        pdf.set_text_color(*ACCENT)
-        draw_ar(pdf, text, pdf.w - 2 * LM - 10, 7, "B" if bold else "", HEAD, x=LM + 3)
-        pdf.set_text_color(*INK)
-        pdf.set_y(y + h + 4)
+    state = {"sec": 0}
 
-    def box(text):
-        pdf.ln(1.5)
-        lines = wrap_ar(pdf, text, pdf.w - 2 * LM - 11, "", BODY - 0.5)
-        h = max(10.0, len(lines) * LEAD + 5.5)
+    def heading_bar(text):
+        colour = SECTION_COLOURS[state["sec"] % len(SECTION_COLOURS)]
+        state["sec"] += 1
+        pdf.ln(4)
         y = pdf.get_y()
-        pdf.set_fill_color(*ACCENT_SOFT)
+        h = 11.5
+        pdf.set_fill_color(*tint(colour, 0.34))
         pdf.rect(LM, y, pdf.w - 2 * LM, h, style="F")
-        pdf.set_fill_color(*ACCENT)
-        pdf.rect(pdf.w - LM - 1.4, y, 1.4, h, style="F")
-        pdf.set_xy(LM + 5, y + 2.8)
+        pdf.set_fill_color(*colour)
+        pdf.rect(pdf.w - LM - 2.2, y, 2.2, h, style="F")
+        pdf.set_xy(LM + 3, y + 2.4)
+        pdf.set_text_color(*colour)
+        draw_ar(pdf, text, pdf.w - 2 * LM - 11, 7, "B" if bold else "", HEAD, x=LM + 3)
+        pdf.set_text_color(*INK)
+        pdf.set_y(y + h + 4.5)
+
+    def sub_heading(text):
+        colour = SECTION_COLOURS[(state["sec"] - 1) % len(SECTION_COLOURS)]
+        pdf.ln(2)
+        y = pdf.get_y()
+        pdf.set_fill_color(*colour)
+        pdf.rect(pdf.w - LM - 2.6, y + 1.4, 2.6, 2.6, style="F")
+        pdf.set_text_color(*colour)
+        draw_ar(pdf, text, pdf.w - 2 * LM - 5, LEAD, "B" if bold else "", BODY + 0.5)
+        pdf.set_text_color(*INK)
+        pdf.ln(1.0)
+
+    def bullet(text):
+        pdf.set_text_color(*INK)
+        draw_ar(pdf, "•  " + text, pdf.w - 2 * LM - 4, LEAD, "", BODY, x=LM + 4)
+        pdf.ln(0.4)
+
+    def box(text, colour):
+        pdf.ln(2)
+        lines = wrap_ar(pdf, text, pdf.w - 2 * LM - 13, "", BODY - 0.5)
+        h = max(10.5, len(lines) * LEAD + 6)
+        y = pdf.get_y()
+        pdf.set_fill_color(*tint(colour, 0.26))
+        pdf.rect(LM, y, pdf.w - 2 * LM, h, style="F")
+        pdf.set_fill_color(*colour)
+        pdf.rect(pdf.w - LM - 1.8, y, 1.8, h, style="F")
+        pdf.set_xy(LM + 5, y + 3)
         draw_ar(pdf, text, pdf.w - 2 * LM - 13, LEAD, "", BODY - 0.5, x=LM + 5)
         pdf.set_text_color(*INK)
-        pdf.set_y(y + h + 3)
+        pdf.set_y(y + h + 3.5)
 
     pdf.add_page()
     band_h = 30
-    pdf.set_fill_color(*ACCENT)
+    pdf.set_fill_color(*NAVY)
     pdf.rect(0, 0, pdf.w, band_h, style="F")
+    pdf.set_fill_color(*TEAL)
+    pdf.rect(0, band_h, pdf.w, 2.2, style="F")        # شريط لون تحت الهيدر
+    pdf.set_fill_color(*PLUM)
+    pdf.rect(0, band_h + 2.2, pdf.w, 1.0, style="F")
     pdf.set_xy(LM, 7)
     pdf.set_text_color(255, 255, 255)
     draw_ar(pdf, title or "محاضرة", pdf.w - 2 * LM, 11, "B" if bold else "", 21)
     pdf.set_xy(LM, 20)
-    pdf.set_text_color(226, 236, 242)
+    pdf.set_text_color(214, 232, 236)
     draw_ar(pdf, meta or "", pdf.w - 2 * LM, 6, "", 10)
     pdf.set_text_color(*INK)
-    pdf.set_y(band_h + 9)
+    pdf.set_y(band_h + 11)
 
     for kind, text in split_blocks(transcript):
         if kind == "h":
             heading_bar(text)
-        elif kind == "box":
-            box(text)
+        elif kind == "h2":
+            sub_heading(text)
+        elif kind == "bullet":
+            bullet(text)
+        elif kind == "def":
+            box(text, GREEN)
+        elif kind == "note":
+            box(text, AMBER)
+        elif kind == "unclear":
+            box(text, GREY)
         else:
             pdf.set_text_color(*INK)
             draw_ar(pdf, text, pdf.w - 2 * LM, LEAD, "", BODY)
-            pdf.ln(1.4)
+            pdf.ln(1.6)
 
     path = path or tempfile.mktemp(suffix=".pdf", prefix="lecture-")
     pdf.output(path)
@@ -4698,6 +4755,12 @@ def export_docx(title, meta, transcript, path=None):
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
         return p
 
+    def shade(p, colour):
+        pPr = p._p.get_or_add_pPr()
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:fill"), colour)
+        pPr.append(shd)
+
     h = rtl(doc.add_paragraph())
     run = h.add_run(title or "محاضرة")
     run.bold = True
@@ -4707,15 +4770,28 @@ def export_docx(title, meta, transcript, path=None):
     mr = m.add_run(meta or "")
     mr.font.size = Pt(10)
     mr.font.color.rgb = RGBColor(0x6E, 0x78, 0x7E)
+
+    idx = 0
+    palette = ("12405A", "0F766E", "7A2E5A", "3B3E8F", "1F6B3B")
     for kind, text in split_blocks(transcript):
         p = rtl(doc.add_paragraph())
         r = p.add_run(text)
         if kind == "h":
             r.bold = True
             r.font.size = Pt(15)
-            r.font.color.rgb = RGBColor(0x12, 0x40, 0x5A)
-        elif kind == "box":
-            r.font.size = Pt(13)
+            r.font.color.rgb = RGBColor.from_string(palette[idx % len(palette)])
+            shade(p, "E8F0F4")
+            idx += 1
+        elif kind == "h2":
+            r.bold = True
+            r.font.size = Pt(14)
+            r.font.color.rgb = RGBColor.from_string(palette[(idx - 1) % len(palette)])
+        elif kind == "def":
+            shade(p, "E4F2E8")
+        elif kind == "note":
+            shade(p, "FBF0D9")
+        elif kind == "unclear":
+            shade(p, "EFEFEF")
     path = path or tempfile.mktemp(suffix=".docx", prefix="lecture-")
     doc.save(path)
     return path
