@@ -515,6 +515,24 @@ def handle_callback(tg, assistant, cq):
                 else:
                     open_feature(tg, assistant, chat_id, parts[3])
             return
+        if data.startswith("ct|"):
+            parts = data.split("|")
+            if len(parts) >= 3:
+                try:
+                    frm = cq.get("from") or {}
+                    contest_answer(tg, assistant, chat_id, frm.get("id") or 0,
+                                   frm.get("first_name") or "", int(parts[1]), int(parts[2]))
+                except Exception:
+                    traceback.print_exc()
+            return
+        if data.startswith("qz|"):
+            parts = data.split("|")
+            if len(parts) >= 3:
+                try:
+                    quiz_answer(tg, assistant, chat_id, int(parts[1]), int(parts[2]))
+                except Exception:
+                    traceback.print_exc()
+            return
         if data.startswith("rr|"):
             parts = data.split("|")
             if len(parts) >= 3 and parts[1] == "stop":
@@ -2999,6 +3017,26 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
         tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
         return True
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    if library_intent(caption):
+        tg.edit(chat_id, mid, "… بحول الصفحة لنص للمكتبة")
+        try:
+            raw = assistant.model.vision(
+                "انت بتحول صفحات الكتب لنص عربي زي ما هو، من غير شرح.",
+                [], base64.b64encode(body).decode(), mime or "image/jpeg",
+                "اكتب كل النص اللي في الصفحة زي ما هو، بالترتيب، من غير أي إضافة.")
+        except Exception as e:
+            print("LIB-OCR-FAIL %s" % str(e)[:120], flush=True)
+            raw = ""
+        text = (raw or "").strip()
+        if len(text) < 40:
+            tg.edit(chat_id, mid, "الصفحة مش واضحة، مش هحفظ نص مش مقروء. جرّب صورة أوضح.")
+            return True
+        doc = _re.sub(r"(ضيفه|ضيف|للمكتبة|المكتبة|احفظه|احفظ)", " ", (caption or "")).strip()[:50] or "صفحات"
+        made = library_add_text(assistant, doc, text)
+        docs, total = library_docs(assistant)
+        print("LIB-IMG chat=%s doc=%s made=%d total=%d" % (chat_id, doc[:20], made, total), flush=True)
+        tg.edit(chat_id, mid, "ضفت صفحة من «%s» للمكتبة. المكتبة بقت %d صفحة." % (doc, total))
+        return True
     try:
         if assistant.db.corpus_count() > 0:
             if solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption):
@@ -3011,7 +3049,7 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
     try:
         answer = assistant.model.vision(
             assistant.system_prompt(mem),
-            assistant.hist(mem, 10)[:-1],
+            assistant.hist(mem, 14)[:-1],
             base64.b64encode(body).decode(),
             mime or "image/jpeg",
             caption or "",
@@ -3043,7 +3081,7 @@ def ask_about_last_image(tg, assistant, chat_id, text):
     mid = tg.send_get_id(chat_id, "… بشوف الصورة تاني")
     try:
         answer = assistant.model.vision(
-            assistant.system_prompt(mem), assistant.hist(mem, 10)[:-1],
+            assistant.system_prompt(mem), assistant.hist(mem, 14)[:-1],
             base64.b64encode(body).decode(), mime, text,
         )
     except Exception as e:
@@ -3249,6 +3287,26 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
         tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
         return True
     assistant.last_image[chat_id] = (body, mime or "image/jpeg", time.time())
+    if library_intent(caption):
+        tg.edit(chat_id, mid, "… بحول الصفحة لنص للمكتبة")
+        try:
+            raw = assistant.model.vision(
+                "انت بتحول صفحات الكتب لنص عربي زي ما هو، من غير شرح.",
+                [], base64.b64encode(body).decode(), mime or "image/jpeg",
+                "اكتب كل النص اللي في الصفحة زي ما هو، بالترتيب، من غير أي إضافة.")
+        except Exception as e:
+            print("LIB-OCR-FAIL %s" % str(e)[:120], flush=True)
+            raw = ""
+        text = (raw or "").strip()
+        if len(text) < 40:
+            tg.edit(chat_id, mid, "الصفحة مش واضحة، مش هحفظ نص مش مقروء. جرّب صورة أوضح.")
+            return True
+        doc = _re.sub(r"(ضيفه|ضيف|للمكتبة|المكتبة|احفظه|احفظ)", " ", (caption or "")).strip()[:50] or "صفحات"
+        made = library_add_text(assistant, doc, text)
+        docs, total = library_docs(assistant)
+        print("LIB-IMG chat=%s doc=%s made=%d total=%d" % (chat_id, doc[:20], made, total), flush=True)
+        tg.edit(chat_id, mid, "ضفت صفحة من «%s» للمكتبة. المكتبة بقت %d صفحة." % (doc, total))
+        return True
     try:
         if assistant.db.corpus_count() > 0:
             if solve_image(tg, assistant, chat_id, mid, body, mime or "image/jpeg", caption):
@@ -3261,7 +3319,7 @@ def handle_image(tg, assistant, chat_id, msg, caption=""):
     try:
         answer = assistant.model.vision(
             assistant.system_prompt(mem),
-            assistant.hist(mem, 10)[:-1],
+            assistant.hist(mem, 14)[:-1],
             base64.b64encode(body).decode(),
             mime or "image/jpeg",
             caption or "",
@@ -3293,7 +3351,7 @@ def ask_about_last_image(tg, assistant, chat_id, text):
     mid = tg.send_get_id(chat_id, "… بشوف الصورة تاني")
     try:
         answer = assistant.model.vision(
-            assistant.system_prompt(mem), assistant.hist(mem, 10)[:-1],
+            assistant.system_prompt(mem), assistant.hist(mem, 14)[:-1],
             base64.b64encode(body).decode(), mime, text,
         )
     except Exception as e:
@@ -3396,6 +3454,21 @@ def handle_document(tg, assistant, chat_id, msg, caption=""):
         traceback.print_exc()
         tg.edit(chat_id, mid, "تنزيل الملف فشل، جرّب تاني.")
         return True
+    if library_intent(caption):
+        text = ""
+        if kind == "text":
+            text = (body or b"").decode("utf-8", "ignore")[:200000]
+        elif kind == "pdf":
+            text = pdf_text(body)
+        if not text.strip() or len(text) < 200:
+            tg.edit(chat_id, mid, "الملف ده مش طالع منه نص واضح. ابعته نص (.txt) أو صور صفحات وأنا أحولها بنفسي.")
+            return True
+        made = library_add_text(assistant, (name or "ملف")[:60], text)
+        docs, total = library_docs(assistant)
+        print("LIB-DOC chat=%s doc=%s made=%d total=%d" % (chat_id, (name or "")[:30], made, total), flush=True)
+        tg.edit(chat_id, mid, "ضفت «%s» للمكتبة — %d صفحة. المكتبة بقت %d صفحة من %d ملف."
+                % ((name or "ملف")[:40], made, total, len(docs)))
+        return True
     mem = assistant.mem_for(chat_id)
     ask = (caption or "").strip() or "لخص الملف ده في نقاط قصيرة ومفيدة."
     assistant.db.add_message(mem, "user", "[ملف] " + (name or "") + " " + (caption or ""))
@@ -3479,3 +3552,486 @@ def ask_about_doc(tg, assistant, chat_id, text):
     tg.send(chat_id, md_to_html(turn_answer(chat_id, answer, True)), html=True)
     print("DOC-ASK chat=%s len=%d" % (chat_id, len(answer)), flush=True)
     return True
+
+
+# ---------------------------------------------------------------- المكتبة الدراسية
+LIB_WORDS = ("المكتبة", "للمكتبة", "في المكتبه", "المكتبه", "خزنه", "خزّنه", "ضيفه", "ضيف الملف",
+             "احفظه", "احفظ الملف", "ارشفه")
+
+
+def library_intent(text):
+    t = _norm_name(text or "")
+    return any(w in t for w in LIB_WORDS)
+
+
+def library_ask_intent(text):
+    """سؤال لازم يترد من المادة نفسها."""
+    t = _norm_name(text or "")
+    marks = ("من المكتبة", "من المكتبه", "من المادة", "من الماده", "من الملف", "من المصدر",
+             "حسب المادة", "حسب الماده", "في المذكرة", "في المذكره", "من المحاضرة", "من الكتاب")
+    return any(w in t for w in marks)
+
+
+LIB_SYS = """انت مساعد مذاكرة. عندك مقتطفات من مادة المستخدم بس.
+- جاوب من المقتطفات دي بس. ممنوع أي معلومة من بره، وممنوع تأليف.
+- اكتب في آخر السطر مصادرك بالشكل: (صفحة ١٢) أو (صفحة ١٢، ١٤).
+- لو الإجابة مش موجودة في المقتطفات قول بالحرف: «المعلومة دي مش في المادة اللي عندي» وسيبها كده.
+- بالمصري، قصير ومباشر، من غير ماركداون."""
+
+
+def library_docs(assistant):
+    rows = corpus_rows(assistant)
+    docs = {}
+    for r in rows:
+        d = r.get("doc") or ""
+        docs[d] = docs.get(d, 0) + 1
+    return docs, len(rows)
+
+
+def library_status(assistant):
+    docs, n = library_docs(assistant)
+    if not n:
+        return "المكتبة فاضية. ابعتلي ملف نص أو صور صفحات واكتب في الكابشن «ضيفه للمكتبة»."
+    lines = ["المكتبة فيها %d صفحة من %d ملف:" % (n, len(docs))]
+    for d, c in list(docs.items())[:8]:
+        lines.append("• %s — %d صفحة" % (d or "ملف", c))
+    lines.append("اسألني أي حاجة واكتب «من المكتبة» لو عايز الإجابة من المادة بس.")
+    return "\n".join(lines)
+
+
+def library_add_text(assistant, doc, text):
+    text = (text or "").strip()
+    if not text:
+        return 0
+    chunks = split_corpus_text(text)
+    if not chunks:
+        return 0
+    made = assistant.db.corpus_add_many(doc, chunks)
+    corpus_reset()
+    print("LIB-ADD doc=%s pages=%d made=%d" % ((doc or "")[:40], len(chunks), made), flush=True)
+    return made
+
+
+def library_add_image(tg, assistant, chat_id, msg, caption=""):
+    """صورة صفحة -> OCR -> المكتبة."""
+    fid, mime, size = pick_image(msg)
+    if not fid:
+        return False
+    if size and size > IMAGE_MAX:
+        tg.send(chat_id, "الصورة كبيرة أوي 🙏 ابعتلي نسخة أصغر.")
+        return True
+    mid = tg.send_get_id(chat_id, "… بحول الصفحة لنص")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للصورة، ابعتها تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=90)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل الصورة فشل، جرّب تاني.")
+        return True
+    try:
+        raw = assistant.model.vision(
+            "انت بتحول صفحات الكتب لنص عربي زي ما هو، من غير شرح ولا تعليق.",
+            [], base64.b64encode(body).decode(), mime or "image/jpeg",
+            "اكتب كل النص اللي في الصفحة زي ما هو، بالترتيب، من غير أي إضافة من عندك.")
+    except Exception as e:
+        print("LIB-OCR-FAIL %s" % str(e)[:120], flush=True)
+        tg.edit(chat_id, mid, "مش قادر أقرا الصفحة دي دلوقتي. جرّب صورة أوضح أو ابعت الملف نص.")
+        return True
+    text = (raw or "").strip()
+    if len(text) < 40:
+        tg.edit(chat_id, mid, "الصفحة مش واضحة، مش هحفظ نص مش مقروء. جرّب صورة أوضح.")
+        return True
+    doc = (caption or "").strip()[:60] or "صفحات"
+    doc = _re.sub(r"(ضيفه|ضيف|للمكتبة|المكتبة|احفظه|احفظ)", " ", doc).strip() or "صفحات"
+    made = library_add_text(assistant, doc, text)
+    tg.edit(chat_id, mid, "ضفت صفحة من «%s» للمكتبة. المكتبة بقت %d صفحة." % (doc, made and library_docs(assistant)[1] or 0))
+    return True
+
+
+def library_answer(assistant, chat_id, text, k=6):
+    """إجابة من المادة بس. بترجع None لو المكتبة فاضية."""
+    rows = corpus_rows(assistant)
+    if not rows:
+        return None
+    picked = with_neighbors(rows, corpus_pick(rows, text, k))
+    if not picked:
+        picked = rows[:k]
+    if not picked:
+        return None
+    blocks = []
+    for c in picked:
+        blocks.append("[%s | صفحة %s]\n%s" % (c.get("doc") or "ملف", c.get("page") or "-", (c.get("body") or "")[:1200]))
+    ctx = "\n---\n".join(blocks)[:9000]
+    try:
+        out = assistant.model.reply(LIB_SYS, [{"role": "user", "content": "السؤال: " + text + "\n\nالمقتطفات:\n" + ctx}])
+    except Exception as e:
+        print("LIB-FAIL %s" % str(e)[:120], flush=True)
+        return None
+    out = brain.strip_json_block(out or "").strip()
+    if not out:
+        return None
+    print("LIB-ANSWER chat=%s chunks=%d out=%d" % (chat_id, len(picked), len(out)), flush=True)
+    return out
+
+
+# ---------------------------------------------------------------- رسالة صوتية: نص + رد
+def handle_voice(tg, assistant, chat_id, msg):
+    """فويس -> نص، وبعدها البوت يرد على الكلام نفسه."""
+    item = (msg or {}).get("voice") or (msg or {}).get("audio") or (msg or {}).get("video_note") or {}
+    fid = item.get("file_id")
+    if not fid:
+        return False
+    dur = int(item.get("duration") or 0)
+    mime = item.get("mime_type") or "audio/ogg"
+    mid = tg.send_get_id(chat_id, "… بسمع الرسالة")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=120)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
+        return True
+    full, _summary, parts = summarize_audio(assistant, body, fname=os.path.basename(fp), mime=mime, duration=dur)
+    if not (full or "").strip():
+        tg.edit(chat_id, mid, "التسجيل مش واضح بالنسبالي، مش هخمّن. ابعته تاني أو اكتبه.")
+        print("VOICE-EMPTY chat=%s dur=%s parts=%d" % (chat_id, dur, parts), flush=True)
+        return True
+    heard = " ".join((full or "").split())
+    print("VOICE chat=%s dur=%s chars=%d" % (chat_id, dur, len(heard)), flush=True)
+    tg.edit(chat_id, mid, "🎧 سمعتك بتقول: " + heard[:400])
+    try:
+        msg2 = dict(msg or {})
+        for k in ("voice", "audio", "video_note"):
+            msg2.pop(k, None)
+        msg2["text"] = heard
+        handle_message(tg, assistant, chat_id, heard, msg2)
+    except Exception:
+        traceback.print_exc()
+        tg.send(chat_id, "سمعتك بس حصلت مشكلة وأنا برد، اكتبلي اللي عايزه.")
+    return True
+
+
+# ---------------------------------------------------------------- ملخص الجروب لما حد ينادي
+SUM_WORDS = ("لخص", "ملخص", "summary", "ايه اللي فات", "إيه اللي فات", "اللي فات", "لخصلي")
+
+
+def wants_thread_summary(text):
+    t = _norm_name(text or "")
+    return any(w in t for w in SUM_WORDS)
+
+
+def thread_summary(assistant, chat_id, limit=50):
+    """ملخص آخر رسايل الجروب من غير ما نخترع: مين قال إيه."""
+    digest, n = group_digest(assistant, chat_id, limit=limit, budget=6000)
+    if not digest:
+        return ""
+    try:
+        out = assistant.model.reply(
+            "انت بتلخص آخر رسايل جروب مصري بالعامية. اكتب ملخص قصير: المواضيع اللي اتكلموا فيها، "
+            "مين قال إيه (بالأسماء اللي في الرسايل)، وأي قرار أو حاجة مطلوبة. من الرسايل بس، "
+            "ومتألفش حاجة. لو مفيش كلام مفيد قول كده في سطر.",
+            [{"role": "user", "content": "آخر %d رسالة:\n%s" % (n, digest)}])
+    except Exception as e:
+        print("SUMF-FAIL %s" % str(e)[:120], flush=True)
+        return ""
+    out = brain.strip_json_block(out or "").strip()
+    print("SUMF chat=%s msgs=%d out=%d" % (chat_id, n, len(out)), flush=True)
+    return out
+
+
+# ---------------------------------------------------------------- كويز من المادة
+QUIZ_SYS = """انت بتعمل أسئلة اختيار من متعدد من مادة المستخدم.
+رجّع JSON بس: [{"q":"السؤال","options":["أ","ب","ج","د"],"correct":0,"page":"12"}]
+- correct = رقم الاختيار الصح من صفر.
+- الأسئلة من النص المرفق بس، وممنوع أي معلومة من بره.
+- كل سؤال له ٤ اختيارات واضحة، واختيار واحد صح بس.
+- عربي بالمصري المفهوم، من غير ماركداون."""
+
+
+def quiz_make(assistant, topic="", n=5):
+    rows = corpus_rows(assistant)
+    if not rows:
+        return []
+    picked = with_neighbors(rows, corpus_pick(rows, topic or "أسئلة مراجعة", 6))
+    if not picked:
+        picked = rows[:6]
+    if not picked:
+        return []
+    ctx = "\n---\n".join("[%s صفحة %s]\n%s" % (c.get("doc") or "ملف", c.get("page") or "-", (c.get("body") or "")[:1200])
+                         for c in picked)[:9000]
+    try:
+        raw = assistant.model.reply(QUIZ_SYS, [{"role": "user", "content": "اعمل %d أسئلة من النص ده:\n%s" % (n, ctx)}])
+    except Exception as e:
+        print("QUIZ-FAIL %s" % str(e)[:120], flush=True)
+        return []
+    data = None
+    try:
+        data = json.loads(brain.extract_json_block(raw) or raw)
+    except Exception:
+        try:
+            data = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+        except Exception:
+            data = None
+    qs = []
+    if isinstance(data, list):
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            q = str(it.get("q") or "").strip()
+            opts = it.get("options") or []
+            try:
+                cor = int(it.get("correct"))
+            except Exception:
+                cor = -1
+            if not q or not isinstance(opts, list) or len(opts) < 3 or not (0 <= cor < len(opts)):
+                continue
+            qs.append({"q": q[:300], "options": [str(o)[:120] for o in opts[:4]], "correct": cor,
+                       "page": str(it.get("page") or "")})
+    print("QUIZ-MADE n=%d raw=%d" % (len(qs), len(raw or "")), flush=True)
+    return qs[:n]
+
+
+def quiz_send(tg, assistant, chat_id, idx=None):
+    """بيبعت السؤال الحالي بالزراير."""
+    try:
+        st = json.loads(assistant.db.get_setting("quiz:%s" % chat_id) or "{}")
+    except Exception:
+        st = {}
+    qs = st.get("qs") or []
+    i = st.get("i", 0) if idx is None else idx
+    if not qs or i >= len(qs):
+        score = st.get("score", 0)
+        assistant.db.set_setting("quiz:%s" % chat_id, "")
+        tg.send(chat_id, "خلص الكويز 🦅 نتيجتك %d من %d." % (score, len(qs) or 0))
+        return
+    q = qs[i]
+    kb = [[{"text": o[:40], "callback_data": "qz|%d|%d" % (i, j)}] for j, o in enumerate(q["options"])]
+    head = "سؤال %d من %d" % (i + 1, len(qs))
+    if q.get("page"):
+        head += " (صفحة %s)" % q["page"]
+    tg.send_get_id(chat_id, head + "\n" + q["q"], keyboard=kb)
+
+
+def quiz_start(tg, assistant, chat_id, topic="", n=5):
+    if not corpus_rows(assistant):
+        return "المكتبة فاضية، مفيش مادة أعمل منها أسئلة. ابعتلي الملف أو صور الصفحات الأول."
+    mid = tg.send_get_id(chat_id, "… بجهز الكويز")
+    qs = quiz_make(assistant, topic, n)
+    if not qs:
+        tg.edit(chat_id, mid, "مقدرتش أطلع أسئلة من المادة دلوقتي، جرّب تاني بعد شوية.")
+        return None
+    assistant.db.set_setting("quiz:%s" % chat_id, json.dumps({"qs": qs, "i": 0, "score": 0}, ensure_ascii=False))
+    tg.edit(chat_id, mid, "كويز %d أسئلة من المادة. اختار الإجابة:" % len(qs))
+    quiz_send(tg, assistant, chat_id)
+    return None
+
+
+def quiz_answer(tg, assistant, chat_id, i, j):
+    try:
+        st = json.loads(assistant.db.get_setting("quiz:%s" % chat_id) or "{}")
+    except Exception:
+        st = {}
+    qs = st.get("qs") or []
+    if not qs or i >= len(qs):
+        return False
+    q = qs[i]
+    ok = (j == q["correct"])
+    if ok:
+        st["score"] = st.get("score", 0) + 1
+    st["i"] = i + 1
+    assistant.db.set_setting("quiz:%s" % chat_id, json.dumps(st, ensure_ascii=False))
+    line = ("✅ صح" if ok else "❌ غلط — الصح: " + q["options"][q["correct"]][:80])
+    tg.send(chat_id, line)
+    quiz_send(tg, assistant, chat_id)
+    return True
+
+
+# ---------------------------------------------------------------- سؤال اليوم ٢٠:٠٠
+def enabled_groups(db):
+    out = []
+    for key in db.setting_keys("gopt:"):
+        try:
+            if (db.get_setting(key) or "") != "1":
+                continue
+            cid = int(key.split(":", 1)[1])
+        except Exception:
+            continue
+        if cid < 0:
+            out.append(cid)
+    return out
+
+
+def cairo_now():
+    import datetime
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo("Africa/Cairo"))
+    except Exception:
+        return datetime.datetime.utcnow() + datetime.timedelta(hours=2)
+
+
+def daily_tick(tg, assistant, db, now=None):
+    """بعت سؤال اليوم مرة واحدة بس لكل جروب مفعّل، الساعة ٨ بالليل بتوقيت القاهرة."""
+    now = now or cairo_now()
+    if now.hour != 20:
+        return 0
+    day = cairo_day()
+    sent = 0
+    for cid in enabled_groups(db):
+        key = "daily:%s:%s" % (cid, day)
+        if db.get_setting(key):
+            continue
+        db.set_setting(key, "1")  # الحجز قبل الإرسال: مستحيل يتبعت مرتين
+        _TG_TURN.value = ("reminder", cid, "daily")
+        try:
+            g_daily(tg, assistant, cid, 0, "حموكشة")
+            sent += 1
+            print("DAILY-POST chat=%s day=%s" % (cid, day), flush=True)
+        except Exception:
+            traceback.print_exc()
+            print("DAILY-FAIL chat=%s" % cid, flush=True)
+        finally:
+            _TG_TURN.value = None
+    return sent
+
+
+def daily_loop(tg, assistant, db):
+    while True:
+        try:
+            daily_tick(tg, assistant, db)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(45)
+
+
+# ---------------------------------------------------------------- مسابقة قبل الامتحان
+CONTEST_N = 10
+
+
+def contest_state(assistant, chat_id):
+    try:
+        return json.loads(assistant.db.get_setting("contest:%s" % chat_id) or "{}") or {}
+    except Exception:
+        return {}
+
+
+def contest_save(assistant, chat_id, st):
+    assistant.db.set_setting("contest:%s" % chat_id, json.dumps(st, ensure_ascii=False))
+
+
+def contest_send(tg, assistant, chat_id):
+    st = contest_state(assistant, chat_id)
+    qs = st.get("qs") or []
+    i = st.get("i", 0)
+    if not qs or i >= len(qs):
+        return
+    q = qs[i]
+    kb = [[{"text": o[:40], "callback_data": "ct|%d|%d" % (i, j)}] for j, o in enumerate(q["options"])]
+    head = "سؤال %d من %d" % (i + 1, len(qs))
+    if q.get("page"):
+        head += " (صفحة %s)" % q["page"]
+    tg.send_get_id(chat_id, head + "\n" + q["q"], keyboard=kb)
+
+
+def contest_start(tg, assistant, chat_id, topic=""):
+    if not corpus_rows(assistant):
+        return "المكتبة فاضية، مفيش مادة أعمل منها مسابقة. ابعتلي الملف أو صور الصفحات الأول."
+    old = contest_state(assistant, chat_id)
+    if old.get("qs") and old.get("i", 0) < len(old["qs"]):
+        return "في مسابقة شغالة أصلاً — خلصوها الأول."
+    mid = tg.send_get_id(chat_id, "… بجهز مسابقة %d أسئلة" % CONTEST_N)
+    qs = quiz_make(assistant, topic, CONTEST_N)
+    if not qs:
+        tg.edit(chat_id, mid, "مقدرتش أطلع أسئلة من المادة دلوقتي، جرّب تاني بعد شوية.")
+        return None
+    st = {"qs": qs, "i": 0, "players": {}, "started": time.time()}
+    contest_save(assistant, chat_id, st)
+    tg.edit(chat_id, mid, "🏁 مسابقة %d أسئلة من المادة. أول واحد يجاوب صح بياخد نقطة." % len(qs))
+    contest_send(tg, assistant, chat_id)
+    print("CONTEST-START chat=%s n=%d" % (chat_id, len(qs)), flush=True)
+    return None
+
+
+def contest_answer(tg, assistant, chat_id, uid, name, i, j):
+    st = contest_state(assistant, chat_id)
+    qs = st.get("qs") or []
+    if not qs or i != st.get("i", 0) or i >= len(qs):
+        return False
+    q = qs[i]
+    if j != q["correct"]:
+        tg.call("answerCallbackQuery", {"callback_query_id": None, "text": "مش دي، جرّب تاني"})
+        return True
+    who = name or ("لاعب %s" % uid)
+    st.setdefault("players", {})
+    key = str(uid)
+    st["players"][key] = {"name": who, "points": int((st["players"].get(key) or {}).get("points", 0)) + 1}
+    st["i"] = i + 1
+    contest_save(assistant, chat_id, st)
+    tg.send(chat_id, "✅ %s جابها صح" % who)
+    if st["i"] >= len(qs):
+        contest_finish(tg, assistant, chat_id, st)
+    else:
+        contest_send(tg, assistant, chat_id)
+    print("CONTEST-ANSWER chat=%s uid=%s i=%d" % (chat_id, uid, st["i"]), flush=True)
+    return True
+
+
+def contest_finish(tg, assistant, chat_id, st):
+    players = st.get("players") or {}
+    ranked = sorted(players.items(), key=lambda kv: (-kv[1]["points"], kv[1]["name"]))
+    if not ranked:
+        tg.send(chat_id, "المسابقة خلصت ومحدش جاوب 😅")
+        contest_save(assistant, chat_id, {})
+        return
+    lines = ["🏁 نتيجة المسابقة:"]
+    for n, (uid, info) in enumerate(ranked[:10], 1):
+        lines.append("%d) %s — %d نقطة" % (n, info["name"], info["points"]))
+        try:
+            assistant.db.add_points(chat_id, int(uid), info["name"], info["points"], 0)
+        except Exception:
+            traceback.print_exc()
+    winner = ranked[0][1]["name"]
+    lines.append("")
+    lines.append("🥇 الفايز: %s" % winner)
+    tg.send_get_id(chat_id, md_to_html(chr(10).join(lines)), html=True)
+    print("CONTEST-FINISH chat=%s players=%d winner=%s" % (chat_id, len(ranked), winner), flush=True)
+    contest_save(assistant, chat_id, {})
+
+
+# ---------------------------------------------------------------- حيل حفظ بالمصري
+MNEMO_WORDS = ("حيلة", "حيل", "سهللي", "ازاي احفظ", "إزاي أحفظ", "احفظ ازاي", "فكرني حيلة")
+
+
+def wants_mnemonic(text):
+    t = _norm_name(text or "")
+    return any(w in t for w in MNEMO_WORDS)
+
+
+def mnemonic(assistant, chat_id, text):
+    rows = corpus_rows(assistant)
+    if not rows:
+        return ""
+    picked = with_neighbors(rows, corpus_pick(rows, text, 4)) or rows[:4]
+    if not picked:
+        return ""
+    ctx = "\n---\n".join("[صفحة %s]\n%s" % (c.get("page") or "-", (c.get("body") or "")[:900]) for c in picked)[:6000]
+    try:
+        out = assistant.model.reply(
+            "انت بتعمل حيل حفظ لطالب مصري قبل الامتحان. اعمل ٢ أو ٣ حيل بس، بالمصري، "
+            "كل واحدة سطر أو اتنين: قافية، أو اختصار من أول حروف، أو قصة صغيرة مربوطة بحاجة من حياته. "
+            "لازم تكون من المعلومات اللي في النص بس، ومتألفش معلومة جديدة. اكتب الحيلة وبعدها المعلومة اللي بتثبتها.",
+            [{"role": "user", "content": "المحتوى:\n" + ctx + "\n\nعايز حيل حفظ للمعلومات الصعبة دي."}])
+    except Exception as e:
+        print("MNEMO-FAIL %s" % str(e)[:120], flush=True)
+        return ""
+    out = brain.strip_json_block(out or "").strip()
+    print("MNEMO chat=%s out=%d" % (chat_id, len(out)), flush=True)
+    return out

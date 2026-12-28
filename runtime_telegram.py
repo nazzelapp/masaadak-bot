@@ -368,6 +368,29 @@ class Assistant:
             return "ماشي، سكتّ نفسي في الجروب ده. لو احتجتني اكتب /enable."
         if cmd == "/notes":
             return self.run_tool(chat_id, "list_notes", {})
+        if cmd in ("/library", "/المكتبة"):
+            rest = (text.partition(" ")[2] or "").strip().lower()
+            if rest in ("clear", "مسح", "امسح"):
+                if (getattr(self, "scope_uid", 0) or 0) not in owner_ids(self):
+                    return "مسح المكتبة لصاحب البوت بس."
+                try:
+                    self.db.turso.execute("DELETE FROM corpus") if self.db.turso else None
+                except Exception:
+                    traceback.print_exc()
+                corpus_reset()
+                return "مسحت المكتبة."
+            return library_status(self)
+        if cmd in ("/contest", "/مسابقة"):
+            note = contest_start(self.tg, self, chat_id, text.partition(" ")[2] or "")
+            return note
+        if cmd in ("/top", "/ترتيب"):
+            if int(chat_id) >= 0:
+                return "الترتيب للجروبات."
+            g_top(self.tg, self, chat_id)
+            return None
+        if cmd in ("/quiz", "/كويز"):
+            quiz_start(self.tg, self, chat_id, text.partition(" ")[2] or "")
+            return None
         if cmd == "/download":
             return _DOWNLOAD_DECLINE
         if cmd == "/quran":
@@ -1830,6 +1853,7 @@ def classify_insult(text):
     if not t:
         return ("", "")
     toks = [w for w in t.replace("،", " ").replace("!", " ").replace("؟", " ").replace("?", " ").split() if w]
+    toks = [w for w in toks if not w.startswith(("اعمل", "أعمل", "نعمل", "بتعمل", "تعمل", "يعمل"))]
     for cat, roots in LEXICON.items():
         for root in roots:
             r = norm_ins(root)
@@ -1866,16 +1890,16 @@ INSULT_MILD = ("غبي", "اهبل", "أهبل", "تافه", "خرا", "زبال
                "احا", "أحا", "احيه", "أحيه", "خرا", "زفت", "وسخ", "ابن الجزمه", "ابن الجزمة", "جزمة", "بوقك")
 
 COMEBACK_ANGLES = (
-    "اقلبه على قدّه بكلمة من كلامه هو",
-    "قارنه بحاجة تافهة من الحياة اليومية",
-    "رد بثقة زيادة كأنك مش سامع الشتيمة أصلاً",
-    "استغرب من جرأته بشكل مضحك",
-    "اسأله سؤال بيربكه ويخليه هو اللي يشرح",
-    "قول إن اللي قاله ده إنجاز يستاهل تصفيق",
-    "اشكره بسخرية على التحليل العميق ده",
-    "قول إن الجروب كله استفاد من الحكمة دي",
-    "علق على التوقيت اللي اختاره للكلام",
-    "خليه هو اللي يضحك الجروب بكلامه هو",
+    "رد هادي وواثق كأن الشتيمة مش مستاهلة أصلاً",
+    "اشكره بأدب على ملاحظته، وكأنها معلومة مفيدة",
+    "قول إنك سمعت الكلام وسجلته، من غير أي تعليق زيادة",
+    "اسأله سؤال بسيط ومؤدب يخليه هو يشرح قصده",
+    "قول إنك مش زعلان، وده بيلخبطه أكتر من أي رد",
+    "رد بجملة قصيرة فيها ثقة ودم خفيف، من غير أي تقليل منه",
+    "خليه هو اللي يضحك على نفسه من غير ما تقول عليه حاجة",
+    "قول إن الجروب شهد لحظة مهمة، وخلاص",
+    "علّق على إن الكلام ده بيوصل، بس مش بالطريقة اللي هو فاكرها",
+    "رد بجملة واحدة مؤدبة تقفل الموضوع",
 )
 RECENT_COMEBACKS = {}
 
@@ -2522,6 +2546,33 @@ def comeback_clean(out):
 INSULT_SEEN = {}
 
 
+INSULT_STRIKES = {}  # (chat, uid) -> [ts,...]
+INSULT_SILENT = {}   # (chat, uid) -> until_ts
+
+
+def insult_may_answer(chat_id, uid, limit=3, window=600, silence=1800):
+    """نفس الشخص بيكرر؟ البوت يسكت عنه بدل ما يفضل يرد ويزود الضربات."""
+    try:
+        key = (int(chat_id), int(uid or 0))
+        now = time.time()
+        until = INSULT_SILENT.get(key, 0)
+        if until and now < until:
+            return False
+        if until and now >= until:
+            INSULT_SILENT.pop(key, None)
+            INSULT_STRIKES.pop(key, None)
+        hits = [t for t in INSULT_STRIKES.get(key, []) if now - t < window]
+        hits.append(now)
+        INSULT_STRIKES[key] = hits
+        if len(hits) >= limit:
+            INSULT_SILENT[key] = now + silence
+            print("INSULT-MUTE chat=%s uid=%s for=%ds" % (chat_id, uid, silence), flush=True)
+            return False
+        return True
+    except Exception:
+        return True
+
+
 def insult_once(chat_id, uid):
     """ردّة واحدة على كل شتيمة — مفيش تبادل ضربات."""
     key = (int(chat_id), int(uid or 0))
@@ -3104,6 +3155,9 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             return
         if not _owner and (is_insult(text) or is_mock(text) or loose_ins):
             uid_i = (msg.get("from") or {}).get("id") or 0
+            if not insult_may_answer(chat_id, uid_i):
+                print("INSULT-STOP chat=%s uid=%s" % (chat_id, uid_i), flush=True)
+                return
             if insult_once(chat_id, uid_i):
                 react_insult(tg, chat_id, msg)
                 out = comeback(assistant, text, (msg.get("from") or {}).get("first_name") or "", chat_id, uid_i)
@@ -3133,6 +3187,34 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                 tg.send(chat_id, "بقدر أفكرك مرة واحدة بس. قولي وقت التذكير.")
                 return
             do_reminder(tg, assistant, chat_id, text)
+            return
+        if (int(chat_id) > 0 or addressed) and wants_thread_summary(text) and int(chat_id) < 0:
+            out = thread_summary(assistant, chat_id, 50)
+            tg.send(chat_id, turn_answer(chat_id, out or "مفيش رسايل كفاية ألخصها."))
+            return
+        if (int(chat_id) > 0 or addressed) and library_ask_intent(text):
+            out = library_answer(assistant, chat_id, text)
+            if out:
+                tg.send_get_id(chat_id, md_to_html(turn_answer(chat_id, out, True)), html=True)
+            else:
+                tg.send(chat_id, "المكتبة فاضية أو مش لاقي المعلومة. ابعتلي المادة الأول.")
+            return
+        if (int(chat_id) > 0 or addressed) and wants_mnemonic(text):
+            out = mnemonic(assistant, chat_id, text)
+            if out:
+                tg.send_get_id(chat_id, md_to_html(turn_answer(chat_id, out, True)), html=True)
+            else:
+                tg.send(chat_id, "محتاج المادة الأول عشان أعمل حيل حفظ من المعلومات نفسها.")
+            return
+        if (int(chat_id) > 0 or addressed) and _re.search(r"(مسابقة|مسابقه|كونتست|contest)", _norm_name(text)):
+            note = contest_start(tg, assistant, chat_id, text)
+            if note:
+                tg.send(chat_id, note)
+            return
+        if (int(chat_id) > 0 or addressed) and _re.search(r"(كويز|كويزلي|اختبرني|امتحنّي|امتحني|quiz)", _norm_name(text)):
+            note = quiz_start(tg, assistant, chat_id, text)
+            if note:
+                tg.send(chat_id, note)
             return
         if int(chat_id) < 0 and called_by_name(text):
             uid = (msg.get("from") or {}).get("id") or 0
@@ -3290,6 +3372,8 @@ def main():
     threading.Thread(target=reminder_loop, args=(db, tg), daemon=True).start()
     start_health_server(db, me, assistant.handle, assistant)
     threading.Thread(target=learning_loop, args=(assistant, db, tg), daemon=True).start()
+    threading.Thread(target=daily_loop, args=(tg, assistant, db), daemon=True, name="daily").start()
+    print("daily-question loop on (20:00 Cairo, enabled groups only)", flush=True)
     self_url = env.get("SELF_URL", "https://masaadak-bot-1.onrender.com/")
     threading.Thread(target=self_ping_loop, args=(self_url,), daemon=True).start()
     print("self-ping on %s" % self_url, flush=True)
@@ -3428,7 +3512,7 @@ def _handle_human_message(tg, assistant, db, msg):
                 return
         if msg.get("voice") or msg.get("audio") or msg.get("video_note"):
             try:
-                if handle_audio_summary(tg, assistant, chat_id, msg):
+                if handle_voice(tg, assistant, chat_id, msg):
                     return
             except Exception:
                 traceback.print_exc()
