@@ -4211,6 +4211,7 @@ LEC_MENU = (
     ("txt", "⬇️ نص"),
     ("pdf", "📕 PDF"),
     ("docx", "📝 Word"),
+    ("raw", "🩹 الخام"),
 )
 
 
@@ -4402,6 +4403,74 @@ def lecture_too_big_note(size, dur=0):
     return "\n".join(lines)
 
 
+LEC_FIX_SYS = """أنت بتراجع نص مفرّغ من محاضرة جامعية لمحمد، بالعامية المصرية.
+مهمتك تصحّح النص من غير ما تغيّر معناه:
+- صلّح الإملاء وعلامات الترقيم وتقسيم الجمل.
+- صلّح الكلمات اللي اتسمعت غلط لو الصح واضح من السياق (زي «الجغرافية» -> «الجغرافيا»).
+- المصطلحات: جغرافيا بشرية، نظم معلومات جغرافية GIS، مساحة، خرائط، تعداد، هجرة، تحضر، مناخ.
+- لو كلمة مش واضحة ومش متأكد منها: سيبها زي ما هي وحط بعدها [مش واضح].
+- ممنوع تماماً تزوّد معلومة أو جملة أو تفسير مش موجود في النص.
+- حافظ على علامات [[الجزء N]] زي ما هي في مكانها.
+- رجّع النص المصلّح بس، من غير أي كلام قبله أو بعده."""
+
+
+def lecture_fix_chunk(assistant, text):
+    try:
+        out = assistant.model.reply(LEC_FIX_SYS, [{"role": "user", "content": text}])
+    except Exception as e:
+        print("LEC-FIX-FAIL %s" % str(e)[:120], flush=True)
+        return ""
+    out = (out or "").strip()
+    if len(out) < len(text) * 0.5:
+        return ""
+    return out
+
+
+def lecture_correct(assistant, transcript):
+    """تصحيح النص المفرّغ على أجزاء. بيرجع (النص المصلّح, عدد الكلمات اللي اتغيرت)."""
+    text = (transcript or "").strip()
+    if not text:
+        return "", 0
+    blocks = re.split(r"(?=\[\[الجزء \d+\]\])", text)
+    parts, any_fail = [], False
+    for b in blocks:
+        b = b.strip()
+        if not b:
+            continue
+        if len(b) <= 4000:
+            fixed = lecture_fix_chunk(assistant, b)
+            parts.append(fixed or b)
+            any_fail = any_fail or not fixed
+            continue
+        buf = ""
+        for line in b.split("\n"):
+            if len(buf) + len(line) > 3500:
+                fixed = lecture_fix_chunk(assistant, buf)
+                parts.append(fixed or buf)
+                any_fail = any_fail or not fixed
+                buf = line
+            else:
+                buf = (buf + "\n" + line).strip("\n")
+        if buf:
+            fixed = lecture_fix_chunk(assistant, buf)
+            parts.append(fixed or buf)
+            any_fail = any_fail or not fixed
+    fixed_text = "\n\n".join(parts).strip()
+    changed = 0
+    try:
+        import difflib
+        a = text.split()
+        b = fixed_text.split()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes():
+            if tag != "equal":
+                changed += max(i2 - i1, j2 - j1)
+    except Exception:
+        changed = 0
+    print("LEC-FIX chars_in=%d chars_out=%d changed=%d failed=%s"
+          % (len(text), len(fixed_text), changed, any_fail), flush=True)
+    return fixed_text, changed
+
+
 def lecture_looks_like_speech(assistant, transcript):
     """يفرق بين كلام محاضرة وكلام غير مفهوم (أغنية/تشويش/تكرار). بيرجع True لو مش مفهوم.
 
@@ -4507,14 +4576,22 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
         "minutes": max(1, int((dur or total * LEC_CHUNK_SEC) / 60)),
         "parts": total,
         "failed": failed,
+        "raw": transcript[:800000],
         "transcript": transcript[:800000],
     }
-    lecture_save(assistant, chat_id, rec)
     lecture_pending_set(assistant, chat_id, False)
-    unclear = lecture_looks_like_speech(assistant, transcript)
+    fixed_text, changed = lecture_correct(assistant, transcript)
+    if fixed_text and len(fixed_text) >= len(transcript) * 0.6:
+        rec["transcript"] = fixed_text[:800000]
+        rec["fixed_words"] = changed
+    else:
+        rec["fixed_words"] = 0
+    unclear = lecture_looks_like_speech(assistant, rec["transcript"])
     rec["unclear"] = unclear
     lecture_save(assistant, chat_id, rec)
-    note = "✅ سمعت المحاضرة — %d دقيقة، %d جزء، النص %d حرف." % (rec["minutes"], total, len(transcript))
+    note = "✅ سمعت المحاضرة — %d دقيقة، %d جزء، النص %d حرف." % (rec["minutes"], total, len(rec["transcript"]))
+    if rec.get("fixed_words"):
+        note += "\n🩹 صلّحت %d كلمة من غير ما أغير المعنى، والنص الخام محفوظ لو عايزه." % rec["fixed_words"]
     if failed:
         note += "\n⚠️ الأجزاء %s مش اتسمعت — النص ناقص فيها." % ", ".join(str(x) for x in failed)
     if unclear:
@@ -4882,6 +4959,26 @@ def lecture_callback(tg, assistant, chat_id, data):
             tg.edit(chat_id, mid, "تم ✅ اختار حاجة تانية:", keyboard=lecture_menu_kb(lid))
         except Exception:
             pass
+        return True
+    if act == "raw":
+        raw = rec.get("raw") or rec.get("transcript") or ""
+        if not raw.strip():
+            tg.send(chat_id, "مفيش نص خام محفوظ للمحاضرة دي.")
+            return True
+        try:
+            import tempfile as _tf
+            path = _tf.mktemp(suffix=".txt", prefix="raw-")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("النص الخام زي ما اتسمع (من غير تصحيح)\n\n" + raw)
+            tg.send_file(chat_id, path, caption="النص الخام")
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        except Exception:
+            traceback.print_exc()
+            tg.send(chat_id, "مش قادر أبعت النص الخام دلوقتي.")
+        print("LEC-RAW chat=%s id=%s" % (chat_id, lid), flush=True)
         return True
     if act == "txt":
         try:
