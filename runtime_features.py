@@ -4398,6 +4398,31 @@ def lecture_too_big_note(size, dur=0):
     return "\n".join(lines)
 
 
+def lecture_looks_like_speech(assistant, transcript):
+    """يفرق بين كلام محاضرة وكلام غير مفهوم (أغنية/تشويش/تكرار). بيرجع True لو مش مفهوم.
+
+    بيسأل الموديل سؤال واحد وبيرجع False عند أي فشل — ممنوع يمنع محاضرة حقيقية بالغلط.
+    """
+    t = (transcript or "").strip()
+    if len(t) < 200:
+        return False
+    low = t.lower()
+    for marker in ("[موسيقى", "موسيقى]", "♪", "[music", "(music", "[applause"):
+        if marker in low:
+            return True
+    try:
+        ask = ("النص ده مفرّغ من تسجيل. قول كلمة واحدة بس: «محاضرة» لو الكلام كلام محاضرة أو شرح علمي مفهوم، "
+               "أو «غير مفهوم» لو الكلام مش كلام محاضرة (أغنية، تشجيع، ضوضاء، جمل ملهاش معنى، تكرار).\n\n"
+               "--- النص ---\n" + t[:2500])
+        out = (assistant.model.reply(LEC_SYS, [{"role": "user", "content": ask}]) or "").strip()
+        print("LEC-QUALITY verdict=%s" % out[:40].replace("\n", " "), flush=True)
+        head = out[:40]
+        return "غير مفهوم" in head
+    except Exception as e:
+        print("LEC-QUALITY-FAIL %s" % str(e)[:120], flush=True)
+        return False
+
+
 def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_hint=0):
     """صوت -> نص كامل -> منيو. بيرجع True لو اتعالج."""
     fid = (item or {}).get("file_id")
@@ -4476,9 +4501,16 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
     }
     lecture_save(assistant, chat_id, rec)
     lecture_pending_set(assistant, chat_id, False)
+    unclear = lecture_looks_like_speech(assistant, transcript)
+    rec["unclear"] = unclear
+    lecture_save(assistant, chat_id, rec)
     note = "✅ سمعت المحاضرة — %d دقيقة، %d جزء، النص %d حرف." % (rec["minutes"], total, len(transcript))
     if failed:
         note += "\n⚠️ الأجزاء %s مش اتسمعت — النص ناقص فيها." % ", ".join(str(x) for x in failed)
+    if unclear:
+        heard = " ".join(transcript.split())[:260]
+        note = ("⚠️ سمعت صوت، بس اللي طالع منه مش كلام محاضرة مفهوم. ده اللي سمعته:\n«%s»\n\n"
+                "لو ده مش اللي بعته، ابعت التسجيل تاني. ولو عايز تكمل بيه زي ما هو، الأزرار تحت." % heard)
     note += "\nاختار عايز إيه:"
     tg.edit(chat_id, mid, note, keyboard=lecture_menu_kb(lid))
     return True
