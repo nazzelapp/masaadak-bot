@@ -515,6 +515,12 @@ def handle_callback(tg, assistant, cq):
                 else:
                     open_feature(tg, assistant, chat_id, parts[3])
             return
+        if data.startswith("lec|"):
+            try:
+                lecture_callback(tg, assistant, chat_id, data)
+            except Exception:
+                traceback.print_exc()
+            return
         if data.startswith("ct|"):
             parts = data.split("|")
             if len(parts) >= 3:
@@ -3435,6 +3441,10 @@ def handle_document(tg, assistant, chat_id, msg, caption=""):
     name = doc.get("file_name") or ""
     mime = doc.get("mime_type") or ""
     size = doc.get("file_size") or 0
+    if (lecture_pending(assistant, chat_id) or lecture_intent(caption)) and lecture_audio_like(name, mime):
+        return lecture_ingest(tg, assistant, chat_id,
+                              {"file_id": fid, "file_size": size, "duration": 0},
+                              name=name, mime=mime or "audio/mpeg")
     kind = doc_kind(name, mime)
     if not kind:
         tg.send(chat_id, "الملف ده مش من الأنواع اللي بقدر أقراها 🙏 ابعتلي PDF أو نص أو صورة.")
@@ -3688,6 +3698,12 @@ def handle_voice(tg, assistant, chat_id, msg):
     if not fid:
         return False
     dur = int(item.get("duration") or 0)
+    mime = item.get("mime_type") or "audio/ogg"
+    if lecture_pending(assistant, chat_id) or lecture_intent((msg or {}).get("caption") or ""):
+        if lecture_ingest(tg, assistant, chat_id, item,
+                          name=(msg.get("audio") or {}).get("file_name") or "", mime=mime):
+            return True
+    mid = tg.send_get_id(chat_id, "… بسمع الرسالة")
     mime = item.get("mime_type") or "audio/ogg"
     mid = tg.send_get_id(chat_id, "… بسمع الرسالة")
     info = tg.call("getFile", {"file_id": fid})
@@ -4159,3 +4175,299 @@ def library_add_pdf(tg, assistant, chat_id, mid, doc_name, body):
     if failed:
         note += " صفحات مش اتقرت: " + ", ".join(failed)
     return added, calls, note
+
+# ======================================================================
+# المحاضر الذكي — تسجيل محاضرة -> نص -> تلخيص وامتحانات وتصدير
+# ======================================================================
+LEC_MAX_BYTES = 20 * 1024 * 1024 - 65536      # سقف تحميل الملفات في Bot API
+LEC_CHUNK_SEC = 600                            # 10 دقايق للجزء
+LEC_DAY_SECONDS = 7200                         # Groq free: 7200 ثانية صوت/يوم
+LEC_DAY_ASH = 1800                             # Groq free: 1800 ثانية/ساعة
+LEC_WORDS = ("سجل المحاضرة", "تسجيل المحاضرة", "محاضرة جديدة", "محاضرة جديده", "lecture", "محاضرة النهاردة", "محاضره جديده")
+
+LEC_SYS = """أنت بتساعد محمد في محاضراته الجامعية، بالعامية المصرية.
+- من النص المكتوب بس. ممنوع أي معلومة من بره وممنوع تأليف.
+- لو حاجة مش واضحة في النص، اكتب [مش واضح] بدل ما تخمّن.
+- من غير ماركداون: ■ للعناوين و• للنقط والأرقام."""
+
+LEC_MENU = (
+    ("sum", "📄 ملخص"),
+    ("out", "🗺️ مخطط"),
+    ("q", "❓ أسئلة متوقعة"),
+    ("mcq", "🎯 كويز ١٠"),
+    ("cards", "🃏 بطاقات"),
+    ("txt", "⬇️ نص المحاضرة"),
+)
+
+
+def lecture_intent(text):
+    t = " ".join((text or "").split()).lower()
+    if not t:
+        return False
+    if t.startswith("/lecture") or t.startswith("/lec") or t.startswith("/محاضرة"):
+        return True
+    return any(w in t for w in LEC_WORDS) and len(t) <= 60
+
+
+def lecture_audio_like(name, mime):
+    m = (mime or "").lower()
+    if m.startswith("audio/") or m in ("video/ogg", "application/ogg"):
+        return True
+    ext = os.path.splitext((name or "").lower())[1]
+    return ext in (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".flac", ".amr", ".mp4", ".mpeg", ".mpga")
+
+
+def lecture_pending_set(assistant, chat_id, on=True):
+    try:
+        if on:
+            assistant.db.set_setting("lecpend:%s" % chat_id, str(int(time.time())))
+        else:
+            assistant.db.set_setting("lecpend:%s" % chat_id, "0")
+    except Exception:
+        traceback.print_exc()
+
+
+def lecture_pending(assistant, chat_id):
+    try:
+        v = assistant.db.get_setting("lecpend:%s" % chat_id, "0") or "0"
+        return int(time.time()) - int(v) < 1800
+    except Exception:
+        return False
+
+
+def lecture_save(assistant, chat_id, rec):
+    lid = rec["id"]
+    try:
+        assistant.db.set_setting("lec:%s:%s" % (chat_id, lid), json.dumps(rec, ensure_ascii=False)[:900000])
+        assistant.db.set_setting("leclast:%s" % chat_id, lid)
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def lecture_load(assistant, chat_id, lid):
+    try:
+        raw = assistant.db.get_setting("lec:%s:%s" % (chat_id, lid), "") or ""
+        return json.loads(raw) if raw.strip().startswith("{") else None
+    except Exception:
+        return None
+
+
+def lecture_last(assistant, chat_id):
+    try:
+        lid = assistant.db.get_setting("leclast:%s" % chat_id, "") or ""
+        return lecture_load(assistant, chat_id, lid) if lid else None
+    except Exception:
+        return None
+
+
+def lecture_seconds_used(assistant):
+    """كام ثانية صوت اتستهلكت النهاردة — عشان نقول لمحمد الحقيقة مش نخمّن."""
+    try:
+        day = time.strftime("%Y-%m-%d", time.localtime())
+        v = assistant.db.get_setting("lecsec:%s" % day, "0") or "0"
+        return int(float(v))
+    except Exception:
+        return 0
+
+
+def lecture_seconds_add(assistant, secs):
+    try:
+        day = time.strftime("%Y-%m-%d", time.localtime())
+        k = "lecsec:%s" % day
+        cur = assistant.db.get_setting(k, "0") or "0"
+        assistant.db.set_setting(k, str(int(float(cur)) + int(secs)))
+    except Exception:
+        pass
+
+
+def lecture_slice(text, budget=14000):
+    """مقطع من النص يمثل المحاضرة كلها لو طويلة: أول + وسط + آخر."""
+    text = text or ""
+    if len(text) <= budget:
+        return text
+    third = budget // 3
+    mid = len(text) // 2
+    return (text[:third] + "\n[...]\n" + text[mid:mid + third] + "\n[...]\n" + text[-third:])
+
+
+def lecture_ask(assistant, rec, want):
+    """محتوى جاهز من نص المحاضرة حسب اللي اتطلب."""
+    transcript = rec.get("transcript") or ""
+    if not transcript.strip():
+        return ""
+    body = lecture_slice(transcript, 14000)
+    if want == "sum":
+        ask = ("لخص المحاضرة دي لطالب هيمتحن فيها. ابدأ بسطر: المحاضرة بتتكلم عن إيه. "
+               "بعدها ■ عناوين فرعية و• نقط قصيرة تحت كل عنوان. كل تعريف ورقم ومصطلح زي ما هو. "
+               "آخر سطر: أهم ٣ حاجات لازم يفتكرها.")
+    elif want == "out":
+        ask = ("اعمل مخطط للمحاضرة على شكل شجرة كلامية: الموضوع الرئيسي، تحته المحاور، وتحت كل محور النقط. "
+               "بالعامية، من غير شرح زيادة. خليه ينفع يتذاكر منه في دقيقة.")
+    elif want == "q":
+        ask = ("اكتب ١٢ سؤال متوقع من المحاضرة دي، من النوع اللي بيجي في الامتحانات: "
+               "تعريف، قارن، علل، اشرح، مثال. تحت كل سؤال سطر واحد يقول الإجابة منين في المحاضرة. "
+               "ممنوع أسئلة عن حاجة مش موجودة في النص.")
+    elif want == "mcq":
+        ask = ("اعمل ١٠ أسئلة اختيار من متعدد من المحاضرة. كل سؤال في سطر، وتحته ٤ اختيارات "
+               "(أ) (ب) (ج) (د)، وبعده سطر: الإجابة: (؟) — والسبب في نص سطر. "
+               "الاختيارات الغلط تكون قريبة من الصح مش سخيفة.")
+    elif want == "cards":
+        ask = ("حوّل المحاضرة لبطاقات مراجعة: كل بطاقة سطرين — «س:» والسؤال، و«ج:» والإجابة في سطر. "
+               "من ١٢ لـ ١٥ بطاقة، أهم التعريفات والأرقام والفرق بين المفاهيم.")
+    else:
+        return ""
+    try:
+        out = assistant.model.reply(LEC_SYS, [{"role": "user", "content": ask + "\n\n--- نص المحاضرة ---\n" + body}])
+    except Exception:
+        traceback.print_exc()
+        out = ""
+    print("LEC-ASK want=%s chars_in=%d out=%d" % (want, len(body), len(out or "")), flush=True)
+    return (out or "").strip()
+
+
+def lecture_txt_path(rec):
+    import tempfile
+    title = (rec.get("title") or "محاضرة")[:40]
+    safe = "".join(c for c in title if c not in '\\/:*?"<>|').strip() or "lecture"
+    path = tempfile.mktemp(suffix=".txt", prefix=safe + "-")
+    head = "المحاضرة: %s\nالتاريخ: %s\nالمدة: %s دقيقة\nالأجزاء: %s\n\n" % (
+        rec.get("title") or "", rec.get("when") or "", rec.get("minutes") or "?", rec.get("parts") or "?")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(head + (rec.get("transcript") or ""))
+    return path
+
+
+def lecture_menu_kb(lid):
+    rows = []
+    pair = []
+    for act, label in LEC_MENU:
+        pair.append({"text": label, "callback_data": "lec|%s|%s" % (lid, act)})
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    return rows
+
+
+def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_hint=0):
+    """صوت -> نص كامل -> منيو. بيرجع True لو اتعالج."""
+    fid = (item or {}).get("file_id")
+    if not fid:
+        return False
+    dur = int((item or {}).get("duration") or dur_hint or 0)
+    size = int((item or {}).get("file_size") or 0)
+    if size and size > LEC_MAX_BYTES:
+        tg.send(chat_id, "التسجيل %d ميجا، وتليجرام مش بيسمح للبوت ينزّل أكتر من ٢٠ ميجا 🙏 "
+                         "اضغطه (mp3 ٦٤k) أو قسمه جزئين وأنا أكمّل." % (size // (1024 * 1024)))
+        print("LEC-TOOBIG chat=%s bytes=%d" % (chat_id, size), flush=True)
+        return True
+    used = lecture_seconds_used(assistant)
+    if dur and used + dur > LEC_DAY_SECONDS:
+        tg.send(chat_id, "المفتاح المجاني بيسمح بـ ٢ ساعة صوت في اليوم، واتستهلك منهم %d دقيقة. "
+                         "التسجيل ده %d دقيقة. جرّب بكرة أو ابعته على أجزاء."
+                % (used // 60, max(1, dur // 60)))
+        print("LEC-QUOTA chat=%s used=%d dur=%d" % (chat_id, used, dur), flush=True)
+        return True
+    mid = tg.send_get_id(chat_id, "🎙️ بنزّل التسجيل…")
+    info = tg.call("getFile", {"file_id": fid})
+    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+    if not fp:
+        tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
+        return True
+    try:
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=300)
+    except Exception:
+        traceback.print_exc()
+        tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
+        return True
+    if not body:
+        tg.edit(chat_id, mid, "التسجيل نزل فاضي. ابعته تاني.")
+        return True
+    key = getattr(assistant.model, "groq_key", "") or ""
+    if not key:
+        tg.edit(chat_id, mid, "مفتاح النسخ الصوتي مش متظبط عندي دلوقتي، فمش هخمّن الكلام.")
+        return True
+    suffix = os.path.splitext(name or fp)[1] or ".ogg"
+    parts = []
+    if dur > LEC_CHUNK_SEC or len(body) > 8 * 1024 * 1024:
+        tg.edit(chat_id, mid, "✂️ بنقسم التسجيل لأجزاء…")
+        parts = split_audio(body, suffix=suffix, chunk_sec=LEC_CHUNK_SEC)
+    if not parts:
+        parts = [(name or os.path.basename(fp), body)]
+    total = len(parts)
+    texts = []
+    failed = []
+    for i, (nm, blob) in enumerate(parts):
+        try:
+            tg.edit(chat_id, mid, "🎙️ بنسخ الجزء %d من %d…" % (i + 1, total))
+        except Exception:
+            pass
+        try:
+            t = groq_transcribe(key, blob, fname=nm, mime=mime)
+        except Exception as e:
+            print("LEC-STT-FAIL part=%d %s" % (i, str(e)[:140]), flush=True)
+            failed.append(i + 1)
+            continue
+        if (t or "").strip():
+            texts.append("[[الجزء %d]]\n%s" % (i + 1, t.strip()))
+    transcript = "\n\n".join(texts).strip()
+    lecture_seconds_add(assistant, dur or (total * LEC_CHUNK_SEC))
+    print("LEC-STT chat=%s dur=%s parts=%d failed=%s chars=%d" % (chat_id, dur, total, failed, len(transcript)), flush=True)
+    if not transcript:
+        tg.edit(chat_id, mid, "التسجيل مش طالع منه كلام مفهوم. مش هخمّن — ابعته أوضح أو اكتب المحاضرة.")
+        return True
+    lid = "%x" % (int(time.time()) & 0xFFFFFF)
+    rec = {
+        "id": lid,
+        "title": (name or "محاضرة").rsplit(".", 1)[0][:60],
+        "when": time.strftime("%Y-%m-%d %H:%M", time.localtime()),
+        "minutes": max(1, int((dur or total * LEC_CHUNK_SEC) / 60)),
+        "parts": total,
+        "failed": failed,
+        "transcript": transcript[:800000],
+    }
+    lecture_save(assistant, chat_id, rec)
+    lecture_pending_set(assistant, chat_id, False)
+    note = "✅ سمعت المحاضرة — %d دقيقة، %d جزء، النص %d حرف." % (rec["minutes"], total, len(transcript))
+    if failed:
+        note += "\n⚠️ الأجزاء %s مش اتسمعت — النص ناقص فيها." % ", ".join(str(x) for x in failed)
+    note += "\nاختار عايز إيه:"
+    tg.edit(chat_id, mid, note, keyboard=lecture_menu_kb(lid))
+    return True
+
+
+def lecture_callback(tg, assistant, chat_id, data):
+    """lec|<id>|<action>"""
+    parts = (data or "").split("|")
+    if len(parts) < 3:
+        return True
+    lid, act = parts[1], parts[2]
+    rec = lecture_load(assistant, chat_id, lid)
+    if not rec:
+        tg.send(chat_id, "المحاضرة دي مش محفوظة عندي. ابعتها تاني وأنا أظبطها.")
+        return True
+    if act == "txt":
+        try:
+            path = lecture_txt_path(rec)
+            tg.send_file(chat_id, path, caption="نص المحاضرة — %d دقيقة" % int(rec.get("minutes") or 0))
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        except Exception:
+            traceback.print_exc()
+            tg.send(chat_id, "التصدير فشل، جرّب تاني.")
+        print("LEC-TXT chat=%s id=%s" % (chat_id, lid), flush=True)
+        return True
+    mid = tg.send_get_id(chat_id, "… بجهز الطلب من المحاضرة")
+    out = lecture_ask(assistant, rec, act)
+    if not out:
+        tg.edit(chat_id, mid, "مش قادر أطلّع ده دلوقتي. النص محفوظ — جرّب زر تاني أو ابعت المحاضرة تاني.")
+        return True
+    out = turn_answer(chat_id, out) if "turn_answer" in globals() else out
+    tg.edit(chat_id, mid, out, keyboard=lecture_menu_kb(lid))
+    print("LEC-CB chat=%s id=%s act=%s out=%d" % (chat_id, lid, act, len(out)), flush=True)
+    return True

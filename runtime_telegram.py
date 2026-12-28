@@ -3046,6 +3046,15 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
         else:
             print("GROUP-OFF chat=%s" % chat_id, flush=True)
             return
+    if lecture_intent(text) and not (isinstance(msg, dict) and (
+            msg.get("voice") or msg.get("audio") or msg.get("video_note") or msg.get("document"))):
+        lecture_pending_set(assistant, chat_id, True)
+        _used = lecture_seconds_used(assistant)
+        tg.send(chat_id, "🎙️ ابعت تسجيل المحاضرة دلوقتي — صوت أو ملف mp3/m4a أقل من ٢٠ ميجا.\n"
+                         "الحد المجاني ٢ ساعة صوت في اليوم، اتستهلك منهم %d دقيقة.\n"
+                         "هطلّعلك النص كامل، وبعده تلخيص ومخطط وأسئلة وكويز وبطاقات وتصدير." % (_used // 60))
+        print("LEC-ASK chat=%s" % chat_id, flush=True)
+        return
     # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()
@@ -3063,6 +3072,12 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
             return
         if isinstance(msg, dict) and (msg.get("voice") or msg.get("audio") or msg.get("video_note")):
             try:
+                if lecture_pending(assistant, chat_id) or lecture_intent((msg or {}).get("caption") or ""):
+                    _lec = msg.get("voice") or msg.get("audio") or msg.get("video_note") or {}
+                    if lecture_ingest(tg, assistant, chat_id, _lec,
+                                      name=(msg.get("audio") or {}).get("file_name") or "",
+                                      mime=_lec.get("mime_type") or "audio/ogg"):
+                        return
                 if handle_audio_summary(tg, assistant, chat_id, msg):
                     return
             except Exception:
