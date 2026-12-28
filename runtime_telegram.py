@@ -3353,6 +3353,12 @@ def check_config(env):
 
 
 def main():
+    # النسخة المنشورة بس هي اللي بتسحب التحديثات: أي نسخة محلية بتقف قبل getUpdates
+    # عشان ما تخطفش رسايله. Render بيحط RENDER=true، و ALLOW_LOCAL_POLL=1 للتشغيل المحلي المقصود.
+    if not (os.environ.get("RENDER") or os.environ.get("ALLOW_LOCAL_POLL")):
+        print("POLL-GUARD local copy: refusing to consume Telegram updates. "
+              "Only the Render instance owns the update stream.", flush=True)
+        return
     print("POLL-ENV RENDER=%s SERVICE=%s CWD=%s" % (
         os.environ.get("RENDER") or "", os.environ.get("RENDER_SERVICE_ID") or "", os.getcwd()), flush=True)
     verify_owner_routing()
