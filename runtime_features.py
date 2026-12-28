@@ -882,6 +882,14 @@ def check_command_routes():
         print("CMD-ROUTE-MISSING %s" % ",".join(missing), flush=True)
     else:
         print("CMD-ROUTE ok=%d/%d" % (len(COMMANDS), len(COMMANDS)), flush=True)
+    try:
+        import fpdf as _fpdf
+        import arabic_reshaper as _ar
+        from bidi.algorithm import get_display as _gdisp
+        import docx as _docx
+        print("EXPORT-LIBS pdf=%s reshaper=ok bidi=ok docx=ok" % getattr(_fpdf, "__version__", "?"), flush=True)
+    except Exception as _e:
+        print("EXPORT-LIBS-MISSING %s" % str(_e)[:120], flush=True)
     return missing
 
 
