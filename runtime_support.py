@@ -2392,7 +2392,7 @@ class Model:
         # one provider with a second provider's response.
         yield self._turn_reply(system, messages, hint)
 
-    def vision(self, system, messages, image_b64, mime="image/jpeg", ask=""):
+    def vision(self, system, messages, image_b64, mime="image/jpeg", ask="", max_tokens=800):
         """بيقرا صورة. Gemini هو اللي عنده رؤية في الطبقة المجانية، فبنروح له مباشرة."""
         last = None
         for model in self._gemini_candidates():
@@ -2410,7 +2410,7 @@ class Model:
                 payload = {
                     "systemInstruction": {"parts": [{"text": system}]},
                     "contents": contents,
-                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 800},
+                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": int(max_tokens or 800)},
                 }
                 data = _post(url, payload, {"Content-Type": "application/json"}, timeout=90)
                 out = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"]).strip()

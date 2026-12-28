@@ -3455,11 +3455,13 @@ def handle_document(tg, assistant, chat_id, msg, caption=""):
         tg.edit(chat_id, mid, "تنزيل الملف فشل، جرّب تاني.")
         return True
     if library_intent(caption):
-        text = ""
-        if kind == "text":
-            text = (body or b"").decode("utf-8", "ignore")[:200000]
-        elif kind == "pdf":
-            text = pdf_text(body)
+        if kind == "pdf":
+            added, calls, note = library_add_pdf(tg, assistant, chat_id, mid, name or "ملف", body)
+            docs, total = library_docs(assistant)
+            print("LIB-DOC chat=%s doc=%s added=%d calls=%d total=%d" % (chat_id, (name or "")[:30], added, calls, total), flush=True)
+            tg.edit(chat_id, mid, note + "\nالمكتبة بقت %d صفحة من %d ملف." % (total, len(docs)))
+            return True
+        text = (body or b"").decode("utf-8", "ignore")[:200000] if kind == "text" else ""
         if not text.strip() or len(text) < 200:
             tg.edit(chat_id, mid, "الملف ده مش طالع منه نص واضح. ابعته نص (.txt) أو صور صفحات وأنا أحولها بنفسي.")
             return True
@@ -4035,3 +4037,125 @@ def mnemonic(assistant, chat_id, text):
     out = brain.strip_json_block(out or "").strip()
     print("MNEMO chat=%s out=%d" % (chat_id, len(out)), flush=True)
     return out
+
+
+# ---------------------------------------------------------------- PDF -> المكتبة صفحة بصفحة
+PDF_PAGES_PER_CALL = 6      # كام صفحة في الطلب الواحد
+PDF_MAX_PAGES = 60          # أقصى عدد صفحات نقبله في الملف الواحد
+PDF_CALL_PAUSE = 1.2        # ثانية بين الطلبات عشان ما نضربش حد السرعة
+PDF_TRANSCRIBE_SYS = ("انت بتحول صفحات كتاب لنص زي ما هو. اكتب النص العربي والإنجليزي بالحرف، "
+                      "من غير شرح ولا تلخيص ولا إضافة. حافظ على ترتيب الصفحات.")
+
+
+def pdf_page_count(body):
+    """عدد صفحات PDF من غير مكتبات: بنعد /Type /Page. لو مش لاقي، بنفترض صفحة واحدة."""
+    try:
+        raw = body or b""
+        n = len(_re.findall(rb"/Type\s*/Page[^s]", raw))
+        if n:
+            return n
+        m = _re.search(rb"/Count\s+(\d+)", raw)
+        if m:
+            return max(1, int(m.group(1)))
+    except Exception:
+        pass
+    return 1
+
+
+def pdf_looks_textual(text, pages):
+    """هل النص المستخرج بالطريقة البسيطة كلام حقيقي وصالح للمكتبة؟
+    لازم كلام فيه مسافات طبيعية، ولو الملف أكتر من صفحة لازم يبقى فيه علامات صفحات،
+    وإلا أرقام الصفحات هتضيع — وساعتها الطريق الصح هو الموديل."""
+    t = (text or "").strip()
+    if len(t) < max(200, 60 * max(1, pages)):
+        return False
+    if pages > 1:
+        has_marks = ("\f" in t) or bool(_re.search(r"(?m)^\s*(?:=== *)?(?:صفحة|page)\s*\d{1,4}", t))
+        if not has_marks:
+            return False
+    sample = t[:6000]
+    good = len(_re.findall(r"[\u0600-\u06FFa-zA-Z0-9\s،.:؛؟!()\-]", sample))
+    if good < len(sample) * 0.9:
+        return False
+    spaces = sample.count(" ")
+    if spaces < len(sample) * 0.06:
+        return False
+    return True
+
+
+def pdf_pages_text(assistant, body, first, last):
+    """صفحات first..last من PDF عن طريق الموديل اللي بيشوف الملف نفسه (بيقرا المطبوع والمصور)."""
+    b64 = base64.b64encode(body or b"").decode()
+    ask = ("دي صفحة %d إلى %d من الملف. اكتب نص كل صفحة بالترتيب، وقبل كل صفحة اكتب سطر لوحده بالشكل:\n"
+           "=== صفحة رقم ===\nوبعدها نص الصفحة زي ما هو. من غير أي كلام من عندك." % (first, last))
+    raw = assistant.model.vision(PDF_TRANSCRIBE_SYS, [], b64, "application/pdf", ask, max_tokens=8192)
+    return raw or ""
+
+
+def split_pages_output(raw, first, last):
+    """نص الموديل -> {رقم الصفحة: النص}. لو مفيش علامات، كله يتحط على أول صفحة في الدفعة."""
+    out = {}
+    cur = None
+    buf = []
+    for line in (raw or "").splitlines():
+        m = _re.match(r"^\s*=*\s*(?:صفحة|صفحه|page)\s*[#:]?\s*(\d{1,4})\s*=*\s*$", line.strip(), _re.I)
+        if m:
+            if cur is not None:
+                out[cur] = "\n".join(buf).strip()
+            cur = int(m.group(1))
+            buf = []
+            continue
+        if cur is not None:
+            buf.append(line)
+    if cur is not None:
+        out[cur] = "\n".join(buf).strip()
+    out = {k: v for k, v in out.items() if v and first <= k <= last}
+    if not out:
+        body = "\n".join((raw or "").splitlines()).strip()
+        if body:
+            out[first] = body
+    return out
+
+
+def library_add_pdf(tg, assistant, chat_id, mid, doc_name, body):
+    """بيرجع (عدد الصفحات اللي اتضافت, عدد الطلبات اللي اتعملت, رسالة)."""
+    pages = pdf_page_count(body)
+    if pages > PDF_MAX_PAGES:
+        return 0, 0, ("الملف %d صفحة، وأنا بحدد %d صفحة في المرة. اقسمه أو ابعتلي أول %d صفحة."
+                      % (pages, PDF_MAX_PAGES, PDF_MAX_PAGES))
+    # 1) الطريق الرخيص: لو النص المستخرج سليم، صفر طلبات
+    crude = pdf_text(body)
+    if pdf_looks_textual(crude, pages):
+        made = library_add_text(assistant, (doc_name or "ملف")[:60], crude)
+        print("LIB-PDF crude=1 pages=%d chunks=%d" % (pages, made), flush=True)
+        return made, 0, "ضفت «%s» من نص الملف مباشرة (%d صفحة، من غير أي طلب للموديل)." % (doc_name[:40], pages)
+    # 2) الموديل يقرا الصفحات دفعة دفعة
+    added = 0
+    calls = 0
+    failed = []
+    first = 1
+    while first <= pages:
+        last = min(first + PDF_PAGES_PER_CALL - 1, pages)
+        if mid:
+            tg.edit(chat_id, mid, "… بقرا صفحات %d–%d من %d" % (first, last, pages))
+        try:
+            raw = pdf_pages_text(assistant, body, first, last)
+            calls += 1
+        except Exception as e:
+            print("LIB-PDF-VISION-FAIL pages=%d-%d err=%s" % (first, last, str(e)[:120]), flush=True)
+            failed.append("%d-%d" % (first, last))
+            first = last + 1
+            time.sleep(PDF_CALL_PAUSE)
+            continue
+        got = split_pages_output(raw, first, last)
+        items = [{"page": str(p), "chunk": 0, "body": t[:4000]} for p, t in sorted(got.items())]
+        if items:
+            added += assistant.db.corpus_add_many((doc_name or "ملف")[:60], items)
+        print("LIB-PDF pages=%d-%d got=%d" % (first, last, len(items)), flush=True)
+        first = last + 1
+        time.sleep(PDF_CALL_PAUSE)
+    corpus_reset()
+    note = "ضفت %d صفحة من «%s» للمكتبة بـ %d طلب." % (added, (doc_name or "ملف")[:40], calls)
+    if failed:
+        note += " صفحات مش اتقرت: " + ", ".join(failed)
+    return added, calls, note
