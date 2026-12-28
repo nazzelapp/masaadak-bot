@@ -4434,6 +4434,12 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
         return False
     dur = int((item or {}).get("duration") or dur_hint or 0)
     size = int((item or {}).get("file_size") or 0)
+    if dur and dur < 60:
+        tg.send(chat_id, "التسجيل ده %d ثانية بس. المحاضرات بتبدأ من دقيقة على الأقل، "
+                         "فمش هعمله محاضرة ولا هصرف عليه من رصيد الصوت.\n"
+                         "لو قصدك تسألني عن حاجة، ابعت الفويس من غير «سجل المحاضرة» وأنا أرد عليه." % dur)
+        print("LEC-TOOSHORT chat=%s dur=%d" % (chat_id, dur), flush=True)
+        return True
     if size and size > LEC_MAX_BYTES:
         tg.send(chat_id, lecture_too_big_note(size, dur))
         print("LEC-TOOBIG chat=%s bytes=%d dur=%d" % (chat_id, size, dur), flush=True)
