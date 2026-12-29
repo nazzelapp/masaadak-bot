@@ -3763,24 +3763,29 @@ def handle_voice(tg, assistant, chat_id, msg):
         if lecture_ingest(tg, assistant, chat_id, item,
                           name=(msg.get("audio") or {}).get("file_name") or "", mime=mime):
             return True
-    mid = tg.send_get_id(chat_id, "… بسمع الرسالة")
-    mime = item.get("mime_type") or "audio/ogg"
-    mid = tg.send_get_id(chat_id, "… بسمع الرسالة")
-    info = tg.call("getFile", {"file_id": fid})
-    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
-    if not fp:
-        tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
-        return True
+    mid = tg.send_get_id(chat_id, "🎙️ بسمع الرسالة…")
     try:
-        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=120)
+        info = tg.call("getFile", {"file_id": fid})
+        fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+        if not fp:
+            tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
+            return True
+        try:
+            _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=120)
+        except Exception:
+            traceback.print_exc()
+            tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
+            return True
+        full, _summary, parts = summarize_audio(assistant, body, fname=os.path.basename(fp), mime=mime, duration=dur)
     except Exception:
         traceback.print_exc()
-        tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
+        print("VOICE-FAIL chat=%s dur=%s" % (chat_id, dur), flush=True)
+        tg.edit(chat_id, mid, "مش سامع الفويس ده كويس. ابعته تاني، أو اكتب اللي عايزه وأنا أرد عليك.")
         return True
-    full, _summary, parts = summarize_audio(assistant, body, fname=os.path.basename(fp), mime=mime, duration=dur)
-    if not (full or "").strip():
-        tg.edit(chat_id, mid, "التسجيل مش واضح بالنسبالي، مش هخمّن. ابعته تاني أو اكتبه.")
-        print("VOICE-EMPTY chat=%s dur=%s parts=%d" % (chat_id, dur, parts), flush=True)
+    heard_words = len(" ".join((full or "").split()).split())
+    if not (full or "").strip() or heard_words < 2:
+        tg.edit(chat_id, mid, "مش سامع الفويس ده كويس. ابعته تاني، أو اكتب اللي عايزه وأنا أرد عليك.")
+        print("VOICE-EMPTY chat=%s dur=%s parts=%d words=%d" % (chat_id, dur, parts, heard_words), flush=True)
         return True
     heard = " ".join((full or "").split())
     print("VOICE chat=%s dur=%s chars=%d" % (chat_id, dur, len(heard)), flush=True)
