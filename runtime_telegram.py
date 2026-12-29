@@ -3055,6 +3055,10 @@ def handle_message(tg, assistant, chat_id, text, msg=None):
                          "هطلّعلك النص كامل، وبعده تلخيص ومخطط وأسئلة وكويز وبطاقات وتصدير." % (_used // 60))
         print("LEC-ASK chat=%s" % chat_id, flush=True)
         return
+    if wants_send_to_someone(text):
+        tg.send(chat_id, turn_answer(chat_id, send_third_party_reply(text)))
+        print("SEND-3P chat=%s" % chat_id, flush=True)
+        return
     # المؤشر بيبدأ من أول لحظة — حتى لو الطلب هيتحول لمسار سريع، بيقفل في الآخر
     stop_typing = threading.Event()
     threading.Thread(target=keep_typing, args=(tg, chat_id, stop_typing), daemon=True).start()

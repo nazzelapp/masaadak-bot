@@ -4241,8 +4241,7 @@ def library_add_pdf(tg, assistant, chat_id, mid, doc_name, body):
         note += " صفحات مش اتقرت: " + ", ".join(failed)
     return added, calls, note
 
-# ======================================================================
-# المحاضر الذكي — تسجيل محاضرة -> نص -> تلخيص وامتحانات وتصدير
+
 # ======================================================================
 LEC_MAX_BYTES = 20 * 1024 * 1024 - 65536      # سقف تحميل الملفات في Bot API
 LEC_CHUNK_SEC = 600                            # 10 دقايق للجزء
@@ -5055,3 +5054,38 @@ def lecture_callback(tg, assistant, chat_id, data):
     tg.edit(chat_id, mid, out, keyboard=lecture_menu_kb(lid))
     print("LEC-CB chat=%s id=%s act=%s out=%d" % (chat_id, lid, act, len(out)), flush=True)
     return True
+
+
+SEND_VERBS = ("ابعت", "أبعت", "بعت", "راسل", "كلم", "بلغ", "وصل")
+SEND_TARGETS = ("له", "لها", "لهم", "ليهم", "ليه", "ليها", "لأصحاب", "لصاحبي", "لصحبي")
+SEND_PHRASES = ("قوله", "قولها", "قولهم", "ابعتله", "ابعتلها", "ابعتلهم", "كلمه", "كلمها",
+                "راسله", "راسلها", "بلغه", "بلغها", "وصلها", "وصله", "قول له", "قول لها")
+
+
+def wants_send_to_someone(text):
+    """هل ده طلب يبعت رسالة لحد تاني؟ (مش «ابعتلي» ولا «قولي»)."""
+    t = " ".join((text or "").split())
+    if not t or len(t) > 120:
+        return False
+    low = t.lower()
+    if "ابعتلي" in t or "أبعتلي" in t or "قولي" in t or "كلمني" in t:
+        return False
+    if any(p in t for p in SEND_PHRASES):
+        return True
+    if any(v in t for v in SEND_VERBS) and any(x in t for x in SEND_TARGETS):
+        return "لي" not in t
+    return False
+
+
+def send_third_party_reply(text):
+    """رد صريح: مش بيبعت لحد، ويعرض المساعدة الحقيقية."""
+    who = ""
+    m = re.search(r"(?:ل|الى|إلى)\s*([\u0600-\u06FF]{3,15})", text or "")
+    if m and m.group(1) not in ("حد", "حدا", "واحد", "حداً"):
+        who = " لـ" + m.group(1)
+    line = "مش معايا طريقة أبعت رسالة لحد تاني%s 🙏 أنا بتكلم جوه الشات ده بس." % who
+    return line + "\nتحب أصيغلك الرسالة وتاخدها تبعتها انت؟"
+
+
+# ======================================================================
+# المحاضر الذكي — تسجيل محاضرة -> نص -> تلخيص وامتحانات وتصدير
