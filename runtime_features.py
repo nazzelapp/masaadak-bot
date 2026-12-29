@@ -2431,6 +2431,44 @@ def _multipart(fields, files):
     return out, "multipart/form-data; boundary=" + boundary
 
 
+def clean_audio(data, suffix=".ogg"):
+    """قص السكوت اللي في الأول والآخر وتظبيط الجهارة قبل التفريغ.
+
+    بيرجع wav نضيف، أو None لو ffmpeg مش موجود أو فشل — وساعتها بنفرّغ الأصلي زي ما هو.
+    """
+    exe = ffmpeg_exe()
+    if not exe or not data:
+        return None
+    import subprocess
+    import tempfile
+    src = tempfile.mktemp(suffix=suffix or ".ogg")
+    dst = src + ".clean.wav"
+    try:
+        with open(src, "wb") as f:
+            f.write(data)
+        subprocess.run(
+            [exe, "-y", "-i", src,
+             "-af", "silenceremove=start_periods=1:start_silence=0.1:start_threshold=-40dB:"
+                    "stop_periods=-1:stop_silence=0.3:stop_threshold=-40dB,"
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+             "-ar", "16000", "-ac", "1", dst],
+            capture_output=True, timeout=180)
+        if os.path.exists(dst) and os.path.getsize(dst) > 1000:
+            with open(dst, "rb") as f:
+                return f.read()
+        print("AUDIO-CLEAN-EMPTY", flush=True)
+        return None
+    except Exception as e:
+        print("AUDIO-CLEAN-FAIL %s" % str(e)[:120], flush=True)
+        return None
+    finally:
+        for p in (src, dst):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
 def groq_transcribe(key, data, fname="audio.ogg", mime="audio/ogg", model=""):
     """Whisper على Groq — بياخد ogg/mp3/m4a ويرجع النص.
 
@@ -2439,6 +2477,11 @@ def groq_transcribe(key, data, fname="audio.ogg", mime="audio/ogg", model=""):
     """
     if not key:
         return ""
+    cleaned = clean_audio(data, os.path.splitext(fname or "")[1] or ".ogg")
+    if cleaned:
+        data, fname, mime = cleaned, "clean.wav", "audio/wav"
+    else:
+        print("AUDIO-CLEAN-SKIP fname=%s" % (fname or ""), flush=True)
     body, ctype = _multipart(
         {"model": model or "whisper-large-v3-turbo", "language": "ar", "response_format": "json", "temperature": "0"},
         {"file": (fname, data, mime)},
