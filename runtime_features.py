@@ -890,6 +890,11 @@ def check_command_routes():
         print("EXPORT-LIBS pdf=%s reshaper=ok bidi=ok docx=ok" % getattr(_fpdf, "__version__", "?"), flush=True)
     except Exception as _e:
         print("EXPORT-LIBS-MISSING %s" % str(_e)[:120], flush=True)
+    try:
+        _fx = ffmpeg_exe()
+        print("AUDIO-FFMPEG %s" % ("ok " + _fx if _fx else "missing"), flush=True)
+    except Exception as _e2:
+        print("AUDIO-FFMPEG missing %s" % str(_e2)[:80], flush=True)
     return missing
 
 
