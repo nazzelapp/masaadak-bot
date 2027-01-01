@@ -1562,14 +1562,52 @@ def work_loop():
                 print("WORK-DONE took=%ds queued=%d" % (int(dt), WORK_Q.qsize()), flush=True)
 
 
+def _rss_mb():
+    """الذاكرة اللي البروسيس شايلها دلوقتي (ميجا). -1 لو مش قادر أقراها."""
+    try:
+        with open("/proc/self/statm", "r") as f:
+            pages = int(f.read().split()[1])
+        return int(pages * 4096 / (1024 * 1024))
+    except Exception:
+        return -1
+
+
+def _peak_mb():
+    try:
+        import resource
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except Exception:
+        return -1
+
+
+def _install_exit_trace():
+    """لو المنصة طلبت مننا نقفل، نسيب سطر في اللوج يقول إننا قفلنا وليه."""
+    import signal
+
+    def _on_term(signum, frame):
+        try:
+            print("GOT-SIGNAL sig=%s uptime=%ds rss_mb=%d peak_mb=%d — exiting on platform request" %
+                  (signum, int(time.time() - HEARTBEAT.get("started", time.time())), _rss_mb(), _peak_mb()), flush=True)
+        except Exception:
+            pass
+        time.sleep(0.5)
+        os._exit(0)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        try:
+            signal.signal(getattr(signal, name), _on_term)
+        except Exception:
+            pass
+
+
 def heartbeat_loop(interval=60, stall=300):
     """سطر كل دقيقة + لو الاستقبال وقف: نطلّع البروسيس عشان Render يقومه من جديد."""
     while True:
         try:
             age = int(time.time() - HEARTBEAT.get("ok_at", time.time()))
-            print("HEARTBEAT uptime=%ds polls=%d last_ok=%ds errors=%d upd_err=%d"
+            print("HEARTBEAT uptime=%ds polls=%d last_ok=%ds errors=%d upd_err=%d rss_mb=%d peak_mb=%d"
                   % (int(time.time() - HEARTBEAT.get("started", time.time())), HEARTBEAT.get("polls", 0),
-                     age, HEARTBEAT.get("errors", 0), HEARTBEAT.get("update_errors", 0)), flush=True)
+                     age, HEARTBEAT.get("errors", 0), HEARTBEAT.get("update_errors", 0), _rss_mb(), _peak_mb()), flush=True)
             with _TG_AUDIT_LOCK:
                 counts = dict(_TG_AUDIT)
             print("TG-AUDIT instance=%s uptime=%ds human=%d post_attempt=%d post_ok=%d blocked=%d" %
@@ -3357,6 +3395,9 @@ def check_config(env):
 
 
 def main():
+    _install_exit_trace()
+    print("BOOT instance=%s pid=%d rss_mb=%d peak_mb=%d ts=%s" %
+          (_TG_INSTANCE, os.getpid(), _rss_mb(), _peak_mb(), time.strftime("%Y-%m-%d %H:%M:%S")), flush=True)
     # النسخة المنشورة بس هي اللي بتسحب التحديثات: أي نسخة محلية بتقف قبل getUpdates
     # عشان ما تخطفش رسايله. Render بيحط RENDER=true، و ALLOW_LOCAL_POLL=1 للتشغيل المحلي المقصود.
     if not (os.environ.get("RENDER") or os.environ.get("ALLOW_LOCAL_POLL")):
