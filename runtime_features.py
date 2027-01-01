@@ -4241,7 +4241,8 @@ def library_add_pdf(tg, assistant, chat_id, mid, doc_name, body):
         note += " صفحات مش اتقرت: " + ", ".join(failed)
     return added, calls, note
 
-
+# ======================================================================
+# المحاضر الذكي — تسجيل محاضرة -> نص -> تلخيص وامتحانات وتصدير
 # ======================================================================
 LEC_MAX_BYTES = 20 * 1024 * 1024 - 65536      # سقف تحميل الملفات في Bot API
 LEC_CHUNK_SEC = 600                            # 10 دقايق للجزء
@@ -4549,7 +4550,11 @@ def lecture_looks_like_speech(assistant, transcript):
 
 
 def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_hint=0):
-    """صوت -> نص كامل -> منيو. بيرجع True لو اتعالج."""
+    """صوت -> نص كامل -> منيو. بيرجع True لو اتعالج.
+
+    الشغل نفسه بقى محفوظ في تورسو (lecjob) فلو النسخة اتقتلت في النص، البوت
+    بيرجع يكمّل من نفس الجزء بدل ما يبدأ المحاضرة من الأول.
+    """
     fid = (item or {}).get("file_id")
     if not fid:
         return False
@@ -4573,59 +4578,245 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
         print("LEC-QUOTA chat=%s used=%d dur=%d" % (chat_id, used, dur), flush=True)
         return True
     mid = tg.send_get_id(chat_id, "🎙️ بنزّل التسجيل…")
-    info = tg.call("getFile", {"file_id": fid})
-    fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
-    if not fp:
-        tg.edit(chat_id, mid, "مش قادر أوصل للتسجيل، ابعته تاني.")
-        return True
+    jid = "%x%02x" % (int(time.time()) & 0xFFFFFFFF, int(time.time() * 100) & 0xFF)
+    job = {
+        "id": jid,
+        "chat": chat_id,
+        "mid": mid,
+        "fid": fid,
+        "name": name or "",
+        "mime": mime or "audio/ogg",
+        "dur": dur,
+        "size": size,
+        "total": 0,
+        "next": 0,
+        "tries": 0,
+        "fails": {},
+        "status": "running",
+        "created": int(time.time()),
+    }
+    lec_job_save(assistant, job)
+    print("LEC-JOB-NEW id=%s chat=%s dur=%d size=%d" % (jid, chat_id, dur, size), flush=True)
+    lec_job_run(tg, assistant, job, resume=False)
+    return True
+
+
+# ---- طابور المحاضرات: الشغل محفوظ في تورسو، فبيرجع يكمّل بعد أي إعادة تشغيل ----
+LEC_JOB_TTL = 6 * 3600          # بعد ٦ ساعات الشغل القديم بنسيبه
+LEC_JOB_CLAIM = 600             # مدة حجز النسخة للشغل
+LEC_JOB_TRIES = 3               # محاولات التنزيل قبل ما نقول فشل
+LEC_CHUNK_TRIES = 3             # محاولات الجزء الواحد قبل ما نعدّيه
+
+
+def _lec_job_key(jid):
+    return "lecjob:%s" % jid
+
+
+def _lec_part_key(jid, i):
+    return "lecpart:%s:%d" % (jid, int(i))
+
+
+def lec_job_save(assistant, job):
+    job["updated"] = int(time.time())
     try:
-        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=300)
+        assistant.db.set_setting(_lec_job_key(job["id"]), json.dumps(job, ensure_ascii=False)[:200000])
+        return True
     except Exception:
         traceback.print_exc()
-        tg.edit(chat_id, mid, "تنزيل التسجيل فشل، جرّب تاني.")
-        return True
-    if not body:
-        tg.edit(chat_id, mid, "التسجيل نزل فاضي. ابعته تاني.")
-        return True
-    key = getattr(assistant.model, "groq_key", "") or ""
-    if not key:
-        tg.edit(chat_id, mid, "مفتاح النسخ الصوتي مش متظبط عندي دلوقتي، فمش هخمّن الكلام.")
-        return True
-    suffix = os.path.splitext(name or fp)[1] or ".ogg"
-    parts = []
-    if dur > LEC_CHUNK_SEC or len(body) > 8 * 1024 * 1024:
-        tg.edit(chat_id, mid, "✂️ بنقسم التسجيل لأجزاء…")
-        parts = split_audio(body, suffix=suffix, chunk_sec=LEC_CHUNK_SEC)
-    if not parts:
-        parts = [(name or os.path.basename(fp), body)]
-    total = len(parts)
-    texts = []
-    failed = []
-    for i, (nm, blob) in enumerate(parts):
+        return False
+
+
+def lec_job_load(assistant, jid):
+    try:
+        raw = assistant.db.get_setting(_lec_job_key(jid), "") or ""
+        return json.loads(raw) if raw.strip().startswith("{") else None
+    except Exception:
+        return None
+
+
+def lec_job_drop(assistant, job):
+    """بنمسح الشغل المؤقت بعد ما يخلص — النص النهائي محفوظ في سجل المحاضرة."""
+    try:
+        assistant.db.set_setting(_lec_job_key(job["id"]), "")
+        for i in range(int(job.get("total") or 0)):
+            assistant.db.set_setting(_lec_part_key(job["id"], i), "")
+    except Exception:
+        pass
+
+
+def lec_job_open(assistant):
+    """الشغل اللي لسه مخلصش."""
+    out = []
+    now = int(time.time())
+    try:
+        keys = assistant.db.setting_keys("lecjob:")
+    except Exception:
+        keys = []
+    for k in keys:
+        jid = k.split("lecjob:", 1)[-1]
+        job = lec_job_load(assistant, jid)
+        if not job or job.get("status") in ("done", "failed"):
+            continue
+        if now - int(job.get("created") or now) > LEC_JOB_TTL:
+            job["status"] = "failed"
+            job["why"] = "expired"
+            lec_job_save(assistant, job)
+            continue
+        out.append(job)
+    return out
+
+
+def lec_job_claim(job):
+    """حجز الشغل للنسخة اللي شغالة، عشان نسختين ما يشتغلوش على نفس المحاضرة."""
+    now = int(time.time())
+    holder = job.get("claim_by")
+    until = int(job.get("claim_until") or 0)
+    if holder and holder != _TG_INSTANCE and until > now:
+        return False
+    job["claim_by"] = _TG_INSTANCE
+    job["claim_until"] = now + LEC_JOB_CLAIM
+    return True
+
+
+def _lec_chunk_seconds(job, i):
+    """المدة اللي الجزء ده بيستهلكها من رصيد اليوم — الجزء الأخير بياخد الباقي."""
+    total = max(1, int(job.get("total") or 1))
+    dur = int(job.get("dur") or 0)
+    if i >= total - 1:
+        if dur:
+            return max(1, dur - LEC_CHUNK_SEC * (total - 1))
+        return LEC_CHUNK_SEC
+    return LEC_CHUNK_SEC
+
+
+def lec_job_run(tg, assistant, job, resume=False):
+    """بيكمّل المحاضرة من الجزء اللي وقفت عنده. بيرجع True لو خلصت."""
+    chat_id = job.get("chat")
+    mid = job.get("mid")
+
+    def say(text):
         try:
-            tg.edit(chat_id, mid, "🎙️ بنسخ الجزء %d من %d…" % (i + 1, total))
+            if mid:
+                tg.edit(chat_id, mid, text)
         except Exception:
             pass
+
+    if not lec_job_claim(job):
+        return False
+    key = getattr(assistant.model, "groq_key", "") or ""
+    if not key:
+        say("مفتاح النسخ الصوتي مش متظبط عندي دلوقتي، فمش هخمّن الكلام.")
+        return False
+    total = int(job.get("total") or 0)
+    at = int(job.get("next") or 0)
+    if resume:
+        say("🔁 رجعت للشغل اللي كان شغال — الجزء %d من %d." % (min(at + 1, max(total, 1)), max(total, 1)))
+    else:
+        say("🎙️ بنزّل التسجيل…")
+    # التنزيل: بنعيده بعد أي إعادة تشغيل، ملف تليجرام نفسه بنفس الـ file_id
+    body = None
+    try:
+        info = tg.call("getFile", {"file_id": job.get("fid")})
+        fp = ((info.get("result") or {}).get("file_path")) if info.get("ok") else None
+        if not fp:
+            raise RuntimeError("getFile %s" % (info.get("description") or "no file_path"))
+        _, body, _ = net.get("api.telegram.org", "/file/bot" + tg.token + "/" + fp, {}, timeout=300)
+        if not body:
+            raise RuntimeError("empty body")
+    except Exception as e:
+        print("LEC-JOB-DL-FAIL id=%s %s" % (job.get("id"), str(e)[:140]), flush=True)
+        job["tries"] = int(job.get("tries") or 0) + 1
+        job["claim_until"] = 0
+        lec_job_save(assistant, job)
+        if job["tries"] >= LEC_JOB_TRIES:
+            job["status"] = "failed"
+            job["why"] = "download"
+            lec_job_save(assistant, job)
+            say("مش قادر أنزّل التسجيل بعد %d محاولات. ابعته تاني وأنا أبدأ من الأول." % LEC_JOB_TRIES)
+            return False
+        say("التنزيل وقع. محفوظ عندي وهجرب تاني بعد شوية.")
+        return False
+    # التقسيم
+    suffix = os.path.splitext(job.get("name") or "audio.ogg")[1] or ".ogg"
+    parts = []
+    if not total or int(job.get("dur") or 0) > LEC_CHUNK_SEC or len(body) > 8 * 1024 * 1024:
+        if not resume:
+            say("✂️ بنقسم التسجيل لأجزاء…")
+        parts = split_audio(body, suffix=suffix, chunk_sec=LEC_CHUNK_SEC)
+    if not parts:
+        parts = [(job.get("name") or "audio.ogg", body)]
+    if not total:
+        job["total"] = len(parts)
+        job["next"] = 0
+        lec_job_save(assistant, job)
+    total = int(job.get("total") or len(parts))
+    if len(parts) != total:
+        # التقسيم اختلف عن المرة اللي فاتت: الأرقام مش هتطابق، فنبدأ الأجزاء من الأول
+        print("LEC-JOB-RESPLIT id=%s was=%d now=%d" % (job.get("id"), total, len(parts)), flush=True)
+        job["total"] = len(parts)
+        job["next"] = 0
+        total = len(parts)
+        lec_job_save(assistant, job)
+    # النسخ جزء جزء، وكل جزء بيتحفظ في تورسو فوراً
+    i = int(job.get("next") or 0)
+    fails = dict(job.get("fails") or {})
+    while i < total:
+        say("🎙️ بنسخ الجزء %d من %d…" % (i + 1, total))
+        nm, blob = parts[i]
         try:
-            t = groq_transcribe(key, blob, fname=nm, mime=mime, model="whisper-large-v3")
+            t = groq_transcribe(key, blob, fname=nm, mime=job.get("mime") or "audio/ogg", model="whisper-large-v3")
         except Exception as e:
-            print("LEC-STT-FAIL part=%d %s" % (i, str(e)[:140]), flush=True)
-            failed.append(i + 1)
-            continue
-        if (t or "").strip():
-            texts.append("[[الجزء %d]]\n%s" % (i + 1, t.strip()))
+            n = int(fails.get(str(i)) or 0) + 1
+            fails[str(i)] = n
+            job["fails"] = fails
+            job["claim_until"] = 0
+            lec_job_save(assistant, job)
+            print("LEC-STT-FAIL id=%s part=%d try=%d %s" % (job.get("id"), i + 1, n, str(e)[:140]), flush=True)
+            if n >= LEC_CHUNK_TRIES:
+                assistant.db.set_setting(_lec_part_key(job.get("id"), i), "")
+                i += 1
+                job["next"] = i
+                job["claim_until"] = int(time.time()) + LEC_JOB_CLAIM
+                lec_job_save(assistant, job)
+                print("LEC-STT-SKIP id=%s part=%d" % (job.get("id"), i), flush=True)
+                continue
+            say("الجزء %d مش اتسمع دلوقتي. محفوظ عندي وهكمّل من عنده تاني." % (i + 1))
+            return False
+        txt = (t or "").strip()
+        try:
+            assistant.db.set_setting(_lec_part_key(job.get("id"), i), txt[:200000])
+        except Exception:
+            traceback.print_exc()
+        lecture_seconds_add(assistant, _lec_chunk_seconds(job, i))
+        i += 1
+        job["next"] = i
+        job["claim_until"] = int(time.time()) + LEC_JOB_CLAIM
+        lec_job_save(assistant, job)
+        print("LEC-CHUNK id=%s part=%d/%d chars=%d" % (job.get("id"), i, total, len(txt)), flush=True)
+    # تجميع النص من الأجزاء المحفوظة
+    texts = []
+    failed = []
+    for k in range(total):
+        t = (assistant.db.get_setting(_lec_part_key(job.get("id"), k), "") or "").strip()
+        if t:
+            texts.append("[[الجزء %d]]\n%s" % (k + 1, t))
+        else:
+            failed.append(k + 1)
     transcript = "\n\n".join(texts).strip()
-    lecture_seconds_add(assistant, dur or (total * LEC_CHUNK_SEC))
-    print("LEC-STT chat=%s dur=%s parts=%d failed=%s chars=%d" % (chat_id, dur, total, failed, len(transcript)), flush=True)
+    print("LEC-STT chat=%s dur=%s parts=%d failed=%s chars=%d" %
+          (chat_id, job.get("dur"), total, failed, len(transcript)), flush=True)
     if not transcript:
-        tg.edit(chat_id, mid, "التسجيل مش طالع منه كلام مفهوم. مش هخمّن — ابعته أوضح أو اكتب المحاضرة.")
+        job["status"] = "failed"
+        job["why"] = "empty"
+        lec_job_save(assistant, job)
+        say("التسجيل مش طالع منه كلام مفهوم. مش هخمّن — ابعته أوضح أو اكتب المحاضرة.")
         return True
     lid = "%x" % (int(time.time()) & 0xFFFFFF)
     rec = {
         "id": lid,
-        "title": (name or ("محاضرة " + time.strftime("%d-%m"))).rsplit(".", 1)[0][:60],
+        "title": (job.get("name") or ("محاضرة " + time.strftime("%d-%m"))).rsplit(".", 1)[0][:60],
         "when": time.strftime("%Y-%m-%d %H:%M", time.localtime()),
-        "minutes": max(1, int((dur or total * LEC_CHUNK_SEC) / 60)),
+        "minutes": max(1, int((int(job.get("dur") or 0) or total * LEC_CHUNK_SEC) / 60)),
         "parts": total,
         "failed": failed,
         "raw": transcript[:800000],
@@ -4651,9 +4842,38 @@ def lecture_ingest(tg, assistant, chat_id, item, name="", mime="audio/ogg", dur_
         note = ("⚠️ سمعت صوت، بس اللي طالع منه مش كلام محاضرة مفهوم. ده اللي سمعته:\n«%s»\n\n"
                 "لو ده مش اللي بعته، ابعت التسجيل تاني. ولو عايز تكمل بيه زي ما هو، الأزرار تحت." % heard)
     note += "\nاختار عايز إيه:"
-    tg.edit(chat_id, mid, note, keyboard=lecture_menu_kb(lid))
+    try:
+        tg.edit(chat_id, mid, note, keyboard=lecture_menu_kb(lid))
+    except Exception:
+        traceback.print_exc()
+    job["status"] = "done"
+    job["lid"] = lid
+    lec_job_drop(assistant, job)
+    print("LEC-JOB-DONE id=%s lid=%s parts=%d failed=%s" % (job.get("id"), lid, total, failed), flush=True)
     return True
 
+
+def lec_resume_watch(assistant, tg, startup=25, every=300):
+    """بعد أي إعادة تشغيل: لو فيه محاضرة وقفت في النص، بنكمّلها بدل ما تضيع."""
+    time.sleep(startup)
+    while True:
+        try:
+            jobs = lec_job_open(assistant)
+            for job in jobs:
+                if job.get("why") == "expired":
+                    try:
+                        tg.send(job.get("chat"), "محاضرة قديمة كانت واقفة من ساعات طويلة ومسحتها. ابعتها تاني لو محتاجها.")
+                    except Exception:
+                        pass
+                    continue
+                if not lec_job_claim(job):
+                    continue
+                lec_job_save(assistant, job)
+                print("LEC-JOB-RESUME id=%s next=%s/%s" % (job.get("id"), job.get("next"), job.get("total")), flush=True)
+                WORK_Q.put(lambda j=dict(job): lec_job_run(tg, assistant, j, resume=True))
+        except Exception:
+            traceback.print_exc()
+        time.sleep(every)
 
 
 # ---- تصدير PDF / DOCX ----
@@ -5085,7 +5305,3 @@ def send_third_party_reply(text):
         who = " لـ" + m.group(1)
     line = "مش معايا طريقة أبعت رسالة لحد تاني%s 🙏 أنا بتكلم جوه الشات ده بس." % who
     return line + "\nتحب أصيغلك الرسالة وتاخدها تبعتها انت؟"
-
-
-# ======================================================================
-# المحاضر الذكي — تسجيل محاضرة -> نص -> تلخيص وامتحانات وتصدير

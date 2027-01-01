@@ -3448,6 +3448,8 @@ def main():
     threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat").start()
     threading.Thread(target=work_loop, daemon=True, name="work").start()
     print("heartbeat on", flush=True)
+    threading.Thread(target=lec_resume_watch, args=(assistant, tg), daemon=True, name="lec-resume").start()
+    print("lec-resume on (المحاضرة الواقفة بتكمّل لوحدها بعد أي إعادة تشغيل)", flush=True)
 
 
     try:
